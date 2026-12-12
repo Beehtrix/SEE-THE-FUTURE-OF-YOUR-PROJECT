@@ -47,6 +47,37 @@ const ROLE_LABELS: Record<RoleName, string> = {
   coder: "Codeur",
 };
 
+// Une ligne d'attente par étape : le texte doit dire ce que l'agent fait
+// maintenant, pas la même phrase à chaque tour (#10).
+const THINKING_LABELS: Record<string, string> = {
+  idea: "L'agent lit votre idée et prépare la première question…",
+  interviewing: "L'intervieweur prépare la question suivante…",
+  brief_draft: "L'agent met à jour le brief avec vos réponses…",
+  brief_validated: "L'agent relit le brief validé avant de continuer…",
+  hypotheses_set: "L'agent prépare les hypothèses de simulation…",
+  simulating: "La simulation tourne, les résultats arrivent…",
+  results_ready: "L'agent prépare la lecture des résultats…",
+  narrating: "L'agent rédige la narration des résultats…",
+  done: "L'agent termine le parcours…",
+};
+
+const THINKING_FALLBACK = "L'agent réfléchit et valide les outils…";
+
+/**
+ * Clés stables des messages : le rôle et le texte, plus un compteur pour les
+ * doublons. Une clé basée sur l'index change de sens dès qu'un message est
+ * inséré ou retiré, et React réutilise alors le mauvais noeud (#10).
+ */
+export function messageKeys(messages: { role: string; content: string }[]): string[] {
+  const seen = new Map<string, number>();
+  return messages.map((message) => {
+    const base = `${message.role}:${message.content}`;
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count === 0 ? base : `${base}#${count}`;
+  });
+}
+
 const SUGGESTIONS = [
   "Je veux ouvrir un dépôt de boissons à Abidjan avec 500 000 FCFA.",
   "Mon idée : vendre des repas préparés près des bureaux.",
@@ -75,6 +106,8 @@ export function InterviewScreen({
       ),
     [session],
   );
+
+  const keys = useMemo(() => messageKeys(messages), [messages]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -151,7 +184,7 @@ export function InterviewScreen({
           ) : null}
           {messages.map((message, index) => (
             <div
-              key={`${message.role}-${index}`}
+              key={keys[index]}
               className={message.role === "user" ? "chat-message chat-message--user" : "chat-message"}
             >
               <span className="chat-message__role">
@@ -169,7 +202,7 @@ export function InterviewScreen({
           {busy ? (
             <div className="chat-message chat-message--thinking">
               <span className="chat-message__role">Agent</span>
-              <p>Il réfléchit, valide les outils et met à jour le brief…</p>
+              <p>{THINKING_LABELS[session?.state ?? ""] ?? THINKING_FALLBACK}</p>
             </div>
           ) : null}
           <div ref={bottomRef} />
@@ -177,12 +210,14 @@ export function InterviewScreen({
 
         {pending.length > 0 ? (
           <div className="permission-stack">
-            {pending.map((permission) => (
+            {pending.map((permission, index) => (
               <div className="permission-card" key={permission.callId}>
                 <div>
                   <strong>Permission requise : {permission.tool}</strong>
                   <p>{permission.reason}</p>
-                  <span className="ui-muted">Appel {permission.callId}</span>
+                  <span className="ui-muted">
+                    Demande {index + 1} sur {pending.length}
+                  </span>
                 </div>
                 <div className="ui-actions">
                   <Button
@@ -227,7 +262,12 @@ export function InterviewScreen({
             onChange={setDraft}
             rows={3}
             placeholder="Décrivez votre idée, vos clients, vos contraintes…"
-            hint="L'agent répond et met à jour le brief après validation des outils."
+            hint="Entrée envoie, Maj+Entrée ajoute une ligne."
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey) return;
+              event.preventDefault();
+              void send();
+            }}
           />
           <Button onClick={send} disabled={busy || !draft.trim() || pending.length > 0}>
             Envoyer

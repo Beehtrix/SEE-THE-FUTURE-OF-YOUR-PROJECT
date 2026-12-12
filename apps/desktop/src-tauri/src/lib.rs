@@ -534,7 +534,7 @@ pub fn run() {
                 match app.path().app_data_dir() {
                     Ok(data_dir) => manager.set_data_dir(data_dir),
                     Err(error) => {
-                        eprintln!("[sidecar] rǸpertoire de donnǸes indisponible: {error}")
+                        eprintln!("[sidecar] Répertoire de données indisponible: {error}")
                     }
                 }
                 if let Ok(resource_dir) = app.path().resource_dir() {
