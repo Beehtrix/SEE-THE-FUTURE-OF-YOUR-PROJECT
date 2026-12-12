@@ -27,6 +27,8 @@ et le versionnage sémantique.
 - Journal technique local toujours actif (`desktop.log`, rotation à 2 Mo),
   nettoyé des clés et du dossier personnel, inclus dans l'export de diagnostic ;
   la politique de confidentialité est mise à jour en conséquence.
+- Réponse de l'agent affichée au fil de l'eau, outil en cours visible et
+  bouton « Annuler » pendant un tour (protocole `1.17.0`, ADR 0020).
 - Bandeau « Moteur local arrêté » et redémarrage automatique du sidecar dès le
   lancement, suspendu après cinq arrêts en une minute.
 - Écran « À propos » : versions, licence MIT, mentions de transparence et
@@ -37,7 +39,7 @@ et le versionnage sémantique.
 - Clés d'API uniquement dans le trousseau du système.
 - Aucune télémétrie automatique dans cette version.
 - Scripts générés exécutés uniquement après revue humaine et en sandbox.
-- Protocole IPC `1.16.0` généré depuis une source unique.
+- Protocole IPC `1.17.0` généré depuis une source unique.
 
 ### Corrigé
 
