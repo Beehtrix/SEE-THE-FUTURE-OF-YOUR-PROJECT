@@ -1,6 +1,20 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import type { AgentDelta } from "@see/protocol";
+
+const ipc = vi.hoisted(() => {
+  const handlers = new Map<string, (delta: AgentDelta) => void>();
+  return {
+    handlers,
+    onAgentDelta: vi.fn((turnId: string, handler: (delta: AgentDelta) => void) => {
+      handlers.set(turnId, handler);
+      return () => handlers.delete(turnId);
+    }),
+  };
+});
+vi.mock("../lib/ipc", () => ({ onAgentDelta: ipc.onAgentDelta }));
 
 import { project } from "../test/fixtures";
 import { InterviewScreen } from "./InterviewScreen";
@@ -42,7 +56,7 @@ describe("InterviewScreen", () => {
 
     expect(onSend).toHaveBeenCalledWith("Mon idée de dépôt");
     await waitFor(() => expect(composer().value).toBe("Mon idée de dépôt"));
-    expect(screen.getByText(/n'a pas été envoyé/)).toBeInTheDocument();
+    expect(screen.getByText(/conservé ici/)).toBeInTheDocument();
   });
 
   it("vide le champ seulement après une réponse réussie", async () => {
@@ -88,5 +102,42 @@ describe("InterviewScreen", () => {
     renderScreen(onSend);
 
     expect(composer().value).toBe("Message en vol");
+  });
+
+  it("affiche la réponse au fil de l'eau, l'outil en cours et permet d'annuler", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[]}
+        roles={["interviewer"]}
+        busy
+        error=""
+        turnId="tour-1"
+        onCancel={onCancel}
+        onSend={vi.fn().mockResolvedValue(true)}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const emit = (delta: Omit<AgentDelta, "projectId" | "turnId">) =>
+      act(() => ipc.handlers.get("tour-1")?.({ projectId: project.id, turnId: "tour-1", ...delta }));
+
+    expect(screen.getByText("Il réfléchit…")).toBeInTheDocument();
+    emit({ kind: "iteration" });
+    emit({ kind: "text", text: "Combien de " });
+    emit({ kind: "text", text: "clients par jour ?" });
+    expect(screen.getByText("Combien de clients par jour ?")).toBeInTheDocument();
+
+    emit({ kind: "tool_start", tool: "save_brief" });
+    expect(screen.getByText("Outil en cours : save_brief…")).toBeInTheDocument();
+    emit({ kind: "tool_end", tool: "save_brief", ok: true });
+    expect(screen.queryByText(/Outil en cours/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Annuler" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Annulation…" })).toBeDisabled();
   });
 });

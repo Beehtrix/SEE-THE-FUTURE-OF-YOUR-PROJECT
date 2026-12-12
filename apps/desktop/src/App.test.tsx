@@ -34,6 +34,8 @@ const ipc = vi.hoisted(() => ({
   pingSidecar: vi.fn(),
   restartSidecar: vi.fn(),
   onSidecarStatus: vi.fn(),
+  onAgentDelta: vi.fn(),
+  cancelAgentTurn: vi.fn(),
   uiLog: vi.fn(),
 }));
 

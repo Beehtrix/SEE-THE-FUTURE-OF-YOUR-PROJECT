@@ -57,3 +57,16 @@ describe("toIpcError", () => {
     expect(toIpcError(new Error("boom")).message).toBe("boom");
   });
 });
+
+describe("annulation", () => {
+  it("présente l'annulation comme une information, sans action", () => {
+    const error = toIpcError({
+      code: -32005,
+      message: "réponse annulée à votre demande",
+      data: { code: "cancelled" },
+    });
+    expect(error.kind).toBe("cancelled");
+    expect(error.message).toBe("Réponse annulée.");
+    expect(error.action).toBeNull();
+  });
+});

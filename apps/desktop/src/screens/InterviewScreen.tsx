@@ -1,4 +1,5 @@
 import type {
+  AgentDelta,
   AgentPendingPermission,
   AgentSession,
   Project,
@@ -15,6 +16,7 @@ import {
 } from "@see/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clearDraftIfUnchanged, mergeUnsent, readDraft, writeDraft } from "../lib/drafts";
+import { onAgentDelta } from "../lib/ipc";
 
 interface Props {
   project: Project;
@@ -27,6 +29,9 @@ interface Props {
   errorAction?: "retry" | "settings" | null;
   /** Résout `true` si l'agent a répondu ; `false` si l'envoi a échoué. */
   onSend: (message: string) => Promise<boolean>;
+  /** Identifiant du tour en cours, pour afficher sa réponse au fil de l'eau. */
+  turnId?: string | null;
+  onCancel?: () => void;
   onResume: (approval: { tool: string; callId: string; decision: "allow" | "deny" | "always" }) => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -51,6 +56,29 @@ const ROLE_LABELS: Record<RoleName, string> = {
   coder: "Codeur",
 };
 
+interface StreamState {
+  text: string;
+  tool: string | null;
+}
+
+const EMPTY_STREAM: StreamState = { text: "", tool: null };
+
+/** Aperçu seulement : la réponse définitive vient du résultat du tour. */
+function applyDelta(current: StreamState, delta: AgentDelta): StreamState {
+  switch (delta.kind) {
+    case "iteration":
+      return current.text ? { ...current, text: `${current.text}\n\n` } : current;
+    case "text":
+      return { ...current, text: current.text + (delta.text ?? "") };
+    case "tool_start":
+      return { ...current, tool: delta.tool ?? null };
+    case "tool_end":
+      return { ...current, tool: null };
+    default:
+      return current;
+  }
+}
+
 const SUGGESTIONS = [
   "Je veux ouvrir un dépôt de boissons à Abidjan avec 500 000 FCFA.",
   "Mon idée : vendre des repas préparés près des bureaux.",
@@ -65,6 +93,8 @@ export function InterviewScreen({
   busy,
   error,
   errorAction = null,
+  turnId = null,
+  onCancel,
   onSend,
   onResume,
   onOpenSettings,
@@ -72,6 +102,8 @@ export function InterviewScreen({
   const [draft, setDraftState] = useState(() => readDraft(project.id));
   const [queued, setQueued] = useState<string | null>(null);
   const [restored, setRestored] = useState(false);
+  const [stream, setStream] = useState<StreamState>(EMPTY_STREAM);
+  const [cancelling, setCancelling] = useState(false);
   const projectId = project.id;
   const bottomRef = useRef<HTMLDivElement>(null);
   const messages = useMemo(
@@ -88,6 +120,19 @@ export function InterviewScreen({
     setRestored(false);
   }, [projectId]);
 
+  useEffect(() => {
+    setStream(EMPTY_STREAM);
+    setCancelling(false);
+    if (!turnId) return undefined;
+    return onAgentDelta(turnId, (delta) => setStream((current) => applyDelta(current, delta)));
+  }, [turnId]);
+
+  const cancel = () => {
+    if (!onCancel || cancelling) return;
+    setCancelling(true);
+    onCancel();
+  };
+
   const setDraft = (text: string) => {
     setDraftState(text);
     setRestored(false);
@@ -96,7 +141,7 @@ export function InterviewScreen({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, queued, pending.length]);
+  }, [messages.length, queued, pending.length, stream.text.length]);
 
   const send = async () => {
     const text = draft.trim();
@@ -212,9 +257,26 @@ export function InterviewScreen({
             </div>
           ) : null}
           {busy ? (
-            <div className="chat-message chat-message--thinking">
-              <span className="chat-message__role">Agent</span>
-              <p>Il réfléchit, valide les outils et met à jour le brief…</p>
+            <div
+              className={
+                stream.text ? "chat-message" : "chat-message chat-message--thinking"
+              }
+              aria-busy="true"
+            >
+              <span className="chat-message__role">
+                {ROLE_LABELS[session?.role ?? "interviewer"]}
+              </span>
+              <p>{stream.text || "Il réfléchit…"}</p>
+              {stream.tool ? (
+                <span className="ui-muted">Outil en cours : {stream.tool}…</span>
+              ) : null}
+              {turnId && onCancel ? (
+                <div className="ui-actions">
+                  <Button variant="ghost" size="small" onClick={cancel} disabled={cancelling}>
+                    {cancelling ? "Annulation…" : "Annuler"}
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
           <div ref={bottomRef} />
@@ -274,7 +336,7 @@ export function InterviewScreen({
             placeholder="Décrivez votre idée, vos clients, vos contraintes…"
             hint={
               restored
-                ? "Votre message n'a pas été envoyé : il est conservé ici, vous pouvez réessayer."
+                ? "Votre message est conservé ici : modifiez-le ou renvoyez-le."
                 : "L'agent répond et met à jour le brief après validation des outils."
             }
           />
