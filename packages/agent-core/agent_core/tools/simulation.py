@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from engine import (
+    QUALITY_PROFILES,
     EngineError,
     Scenario,
     SimulationConfig,
@@ -15,12 +16,13 @@ from ..models import AgentModel
 from .base import ToolContext, ToolExecution, ToolSpec
 
 _SIMULATION_STATES = frozenset({"hypotheses_set", "simulating", "results_ready"})
+_FINAL_RUNS = QUALITY_PROFILES["final"].runs
 
 
 class RunSimulationInput(AgentModel):
     scenario: Scenario | None = None
     seed: int = 42
-    runs: int = 10_000
+    runs: int = _FINAL_RUNS
     histogram_bins: int = 40
 
 
@@ -28,7 +30,7 @@ class CompareScenariosInput(AgentModel):
     scenario_a: Scenario
     scenario_b: Scenario
     seed: int = 42
-    runs: int = 10_000
+    runs: int = _FINAL_RUNS
 
 
 class CompareScenariosOutput(AgentModel):
