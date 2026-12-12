@@ -2,7 +2,7 @@
 
 > **Statut : provisoire.** Ce texte décrit le comportement réel de la version
 > `3.0.0` du logiciel et doit être validé par un conseil juridique avant
-> diffusion commerciale. Dernière mise à jour : 2026-11-24.
+> diffusion commerciale. Dernière mise à jour : 2026-12-12.
 
 ## 1. Données traitées localement
 
@@ -12,6 +12,7 @@ restent sur votre machine, dans le répertoire de données de l'application :
 - projets, briefs, scénarios, hypothèses et événements ;
 - runs de simulation persistés, versions nommées et branches ;
 - préférences d'affichage, de langue et de journal d'erreurs ;
+- journal technique de fonctionnement (voir section 3) ;
 - exports `.simproj`, dossiers Markdown et PDF que vous créez.
 
 Aucun compte, aucune synchronisation et aucun serveur See The Future ne sont
@@ -46,12 +47,23 @@ la destination des données avant d'activer une API distante.
 **Aucun envoi automatique n'existe dans cette version.**
 
 - Aucun rapport de crash n'est transmis.
-- Le journal local des erreurs est **désactivé par défaut**. S'il est activé,
-  il conserve au plus dix messages nettoyés sur votre machine et n'est jamais
-  transmis automatiquement.
-- Le bouton « Exporter le diagnostic » produit un fichier JSON local. Avant
-  écriture, les clés, jetons, chemins locaux, courriels et noms de projets sont
-  masqués. Vous restez libre de le relire avant de le partager avec le support.
+- Un **journal technique** est toujours tenu sur votre machine pour pouvoir
+  diagnostiquer un arrêt ou un plantage. Il contient des messages de
+  fonctionnement du moteur et de l'interface (démarrages, arrêts, erreurs,
+  délais dépassés), jamais le contenu de vos projets ni de vos conversations
+  avec l'agent. Avant écriture, les clés et jetons sont masqués et votre
+  dossier personnel est remplacé par `~`. Il est limité à environ 4 Mo (un
+  fichier courant de 2 Mo et une archive) et n'est jamais transmis. Emplacement :
+  - Windows : `%LOCALAPPDATA%\com.seethefuture.desktop\logs\` ;
+  - macOS : `~/Library/Logs/com.seethefuture.desktop/` ;
+  - Linux : `~/.local/share/com.seethefuture.desktop/logs/`.
+- Le journal local des erreurs de l'interface est **désactivé par défaut**.
+  S'il est activé, il conserve au plus dix messages nettoyés sur votre machine
+  et n'est jamais transmis automatiquement.
+- Le bouton « Exporter le diagnostic » produit un fichier JSON local qui inclut
+  les cent dernières lignes du journal technique. Avant écriture, les clés,
+  jetons, chemins locaux, courriels et noms de projets sont masqués. Vous restez
+  libre de le relire avant de le partager avec le support.
 
 ## 4. Durée de conservation et suppression
 
@@ -61,6 +73,8 @@ Les données restent aussi longtemps que vous les conservez. Vous pouvez :
   runs, branches et versions associés ;
 - supprimer les exports et sauvegardes que vous avez créés ;
 - désactiver le journal d'erreurs, ce qui efface immédiatement ses entrées ;
+- supprimer à tout moment les fichiers du journal technique (dossier `logs`
+  indiqué en section 3) ;
 - désinstaller l'application et supprimer son répertoire de données.
 
 Les sauvegardes `.simproj` que vous avez copiées ailleurs restent sous votre
