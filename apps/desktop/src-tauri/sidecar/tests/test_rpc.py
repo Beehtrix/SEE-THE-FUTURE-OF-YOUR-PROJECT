@@ -715,6 +715,120 @@ def test_agent_turn_streams_text_and_records_trace(sidecar: SidecarProcess) -> N
         server.server_close()
 
 
+def _slow_agent_setup(
+    sidecar: SidecarProcess, release: threading.Event
+) -> tuple[Any, dict[str, Any]]:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            release.wait(timeout=20)
+            body = (
+                b'data: {"choices":[{"delta":{"content":"Fini"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    project = sidecar.call("project.create", {"name": "Agent lent"}, request_id=900)[
+        "result"
+    ]["project"]
+    profile = sidecar.call(
+        "provider.profile.save",
+        {
+            "projectId": project["id"],
+            "name": "Faux lent",
+            "provider": "openai-compatible",
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+            "model": "gpt-4o-mini",
+        },
+        request_id=901,
+    )["result"]["profile"]
+    sidecar.call(
+        "provider.role.set",
+        {
+            "projectId": project["id"],
+            "role": "interviewer",
+            "providerProfileId": profile["id"],
+            "model": "gpt-4o-mini",
+        },
+        request_id=902,
+    )
+    prepared = sidecar.call("agent.prepare", {"projectId": project["id"]}, request_id=903)[
+        "result"
+    ]
+    params = {
+        "projectId": project["id"],
+        "profile": prepared["profile"],
+        "role": prepared["role"],
+        "apiKey": "test-key",
+        "message": "Bonjour",
+    }
+    return server, params
+
+
+def test_slow_agent_turn_does_not_block_other_requests(sidecar: SidecarProcess) -> None:
+    release = threading.Event()
+    server, params = _slow_agent_setup(sidecar, release)
+    try:
+        sidecar.send({"jsonrpc": "2.0", "id": 910, "method": "agent.turn", "params": params})
+        started = time.monotonic()
+        pong = sidecar.call("ping", {"echo": "pendant"}, request_id=911)
+        assert pong["id"] == 911
+        assert pong["result"]["echo"] == "pendant"
+        data = sidecar.call("project.data", {"projectId": params["projectId"]}, request_id=912)
+        assert data["id"] == 912
+        assert "result" in data
+        assert time.monotonic() - started < 5
+
+        busy = sidecar.call("agent.turn", params, request_id=913)
+        assert busy["id"] == 913
+        assert busy["error"]["data"]["code"] == "agent_busy"
+
+        release.set()
+        turn = sidecar.read_json(timeout=20)
+        assert turn["id"] == 910
+        assert turn["result"]["text"] == "Fini"
+        assert turn["result"]["session"]["thread"][0]["content"] == "Bonjour"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_agent_turn_keeps_user_message_when_provider_fails(
+    sidecar: SidecarProcess,
+) -> None:
+    release = threading.Event()
+    release.set()
+    server, params = _slow_agent_setup(sidecar, release)
+    server.shutdown()
+    server.server_close()
+
+    failed = sidecar.call("agent.turn", params, request_id=920)
+    assert "error" in failed
+    state = sidecar.call("agent.state", {"projectId": params["projectId"]}, request_id=921)
+    thread = state["result"]["session"]["thread"]
+    assert [item["content"] for item in thread] == ["Bonjour"]
+
+    retried = sidecar.call("agent.turn", params, request_id=922)
+    assert "error" in retried
+    state = sidecar.call("agent.state", {"projectId": params["projectId"]}, request_id=923)
+    assert len(state["result"]["session"]["thread"]) == 1
+
+
 def test_agent_benchmark_query_uses_brief_and_recovers_from_free_text(
     sidecar: SidecarProcess,
 ) -> None:

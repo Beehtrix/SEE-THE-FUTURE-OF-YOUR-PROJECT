@@ -9,6 +9,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
@@ -34,12 +35,20 @@ from . import (
     simulation_service,
     template_service,
 )
+from .main_thread import MainThreadCalls
 from .protocol_models import PROTOCOL_VERSION, JSONRPCRequest
-from .storage_service import close_store, get_store
+from .storage_service import bind_owner_thread, close_store, get_store
 
 logger = logging.getLogger("see.sidecar")
 
 MAX_MESSAGE_BYTES = 1024 * 1024
+
+# Méthodes dont la durée dépend d'un fournisseur IA : exécutées hors de la
+# boucle RPC pour que les autres requêtes restent servies pendant l'attente.
+BACKGROUND_METHODS = frozenset(
+    {"agent.turn", "provider.chat", "provider.test", "provider.models"}
+)
+BACKGROUND_WORKERS = 4
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -970,6 +979,12 @@ class RpcServer:
         )
         self.analysis = analysis or analysis_service.AnalysisService()
         self.explain = explain or explain_service.ExplainService()
+        self._owner_calls = MainThreadCalls()
+        self._background = ThreadPoolExecutor(
+            max_workers=BACKGROUND_WORKERS, thread_name_prefix="sidecar-bg"
+        )
+        self._active_turns: set[str] = set()
+        self._active_turns_lock = threading.Lock()
 
     def _persist_result(
         self,
@@ -989,12 +1004,14 @@ class RpcServer:
     def serve(self) -> int:
         logger.info("sidecar ready (pid=%s)", os.getpid())
         self._writer.start()
+        bind_owner_thread(self._owner_calls)
         reader = threading.Thread(
             target=self._read_loop, name="sidecar-reader", daemon=True
         )
         reader.start()
         try:
             while not self._shutdown:
+                self._owner_calls.drain()
                 try:
                     raw = self._inbound.get(timeout=0.01)
                 except queue.Empty:
@@ -1005,6 +1022,9 @@ class RpcServer:
                 self._handle_line(raw)
                 self.simulation.process_completed()
         finally:
+            self._owner_calls.close()
+            bind_owner_thread(None)
+            self._background.shutdown(wait=False, cancel_futures=True)
             # Les ``final`` déjà calculés sont persistés avant l'arrêt ; les
             # runs encore actifs sont annulés par le service.
             self.simulation.process_completed()
@@ -1116,30 +1136,87 @@ class RpcServer:
             },
         )
 
-        try:
-            result = handler(request.params or {}, context)
-        except RpcError as exc:
-            if not is_notification:
-                self._write_error(request.id, exc.code, exc.message, exc.data)
+        params = request.params or {}
+        if request.method in BACKGROUND_METHODS and not is_notification:
+            self._submit_background(request.id, request.method, handler, params, context)
             return
-        except Exception:
-            logger.error("handler failed: %s\n%s", request.method, traceback.format_exc())
-            if not is_notification:
-                self._write_error(
-                    request.id,
-                    INTERNAL_ERROR,
-                    f"internal error in {request.method}",
-                )
+
+        if not self._execute(request.id, request.method, handler, params, context,
+                             respond=not is_notification):
             return
 
         if not is_notification:
-            self._write({"jsonrpc": "2.0", "id": request.id, "result": result})
             if request.method == "simulation.start":
                 # La réponse est déjà en file du writer : le premier événement
                 # du run ne peut pas la précéder.
                 self.simulation.activate()
             elif request.method in ("simulation.surface", "simulation.goalseek"):
                 self.analysis.activate()
+
+    def _execute(
+        self,
+        request_id: Any,
+        method: str,
+        handler: Handler,
+        params: dict[str, Any],
+        context: RequestContext,
+        *,
+        respond: bool = True,
+    ) -> bool:
+        try:
+            result = handler(params, context)
+        except RpcError as exc:
+            if respond:
+                self._write_error(request_id, exc.code, exc.message, exc.data)
+            return False
+        except Exception:
+            logger.error("handler failed: %s\n%s", method, traceback.format_exc())
+            if respond:
+                self._write_error(request_id, INTERNAL_ERROR, f"internal error in {method}")
+            return False
+        if respond:
+            self._write({"jsonrpc": "2.0", "id": request_id, "result": result})
+        return True
+
+    def _submit_background(
+        self,
+        request_id: Any,
+        method: str,
+        handler: Handler,
+        params: dict[str, Any],
+        context: RequestContext,
+    ) -> None:
+        turn_key: str | None = None
+        if method == "agent.turn":
+            project_id = params.get("projectId")
+            if isinstance(project_id, str) and project_id.strip():
+                turn_key = project_id.strip()
+                with self._active_turns_lock:
+                    if turn_key in self._active_turns:
+                        self._write_error(
+                            request_id,
+                            AGENT_ERROR,
+                            "un tour d'agent est déjà en cours pour ce projet",
+                            {"code": "agent_busy", "retryable": True},
+                        )
+                        return
+                    self._active_turns.add(turn_key)
+
+        def run() -> None:
+            try:
+                self._execute(request_id, method, handler, params, context)
+            finally:
+                if turn_key is not None:
+                    with self._active_turns_lock:
+                        self._active_turns.discard(turn_key)
+
+        try:
+            self._background.submit(run)
+        except RuntimeError:
+            if turn_key is not None:
+                with self._active_turns_lock:
+                    self._active_turns.discard(turn_key)
+            self._write_error(request_id, INTERNAL_ERROR, "le sidecar s'arrête")
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         self._write({"jsonrpc": "2.0", "method": method, "params": params})
