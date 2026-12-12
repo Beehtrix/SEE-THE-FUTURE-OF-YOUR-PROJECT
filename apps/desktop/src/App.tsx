@@ -38,13 +38,15 @@ function useTheme() {
   }, [theme]);
   return [theme, setTheme] as const;
 }
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   SandboxReviewPanel,
   type SandboxProposal,
 } from "./components/SandboxReviewPanel";
 import { GuidedTour } from "./components/onboarding/GuidedTour";
 import { useViewHotkeys } from "./hooks/useViewHotkeys";
-import { installCrashLogger } from "./lib/crashlog";
+import { installCrashLogger, installTechnicalLogger } from "./lib/crashlog";
+import { toIpcError, type ErrorAction } from "./lib/errors";
 import { downloadBase64, downloadText } from "./lib/download";
 import { BriefScreen } from "./screens/BriefScreen";
 import { BranchesScreen } from "./screens/BranchesScreen";
@@ -74,6 +76,7 @@ import {
   listProjects,
   listRoles,
   listTemplates,
+  onSidecarStatus,
   onSimulationProgress,
   pingSidecar,
   restartSidecar,
@@ -128,8 +131,7 @@ function timestamp(): string {
 }
 
 function humanize(reason: unknown): string {
-  const text = reason instanceof Error ? reason.message : String(reason);
-  return text.replace(/^Error:\s*/i, "");
+  return toIpcError(reason).message;
 }
 
 function suggestedView(data: ProjectDataResult, session: AgentSession | null): View {
@@ -175,6 +177,7 @@ function sandboxProposalFromEvent(event: AgentToolEvent): SandboxProposal | null
 export function App() {
   const [theme, setTheme] = useTheme();
   const [status, setStatus] = useState<SidecarStatus | null>(null);
+  const runningRef = useRef<boolean | null>(null);
   const [health, setHealth] = useState<HealthResult | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [templates, setTemplates] = useState<TemplateSummary[]>([]);
@@ -197,6 +200,7 @@ export function App() {
   const cockpitDirty = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [errorAction, setErrorAction] = useState<ErrorAction>(null);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [locale, setLocale] = useState<"fr" | "en">(() =>
     localStorage.getItem("seefuture.locale") === "en" ? "en" : "fr",
@@ -228,6 +232,7 @@ export function App() {
 
   const refreshStatus = useCallback(async () => {
     const nextStatus = await getSidecarStatus();
+    runningRef.current = nextStatus.running;
     setStatus(nextStatus);
     if (nextStatus.running) {
       setHealth(await getSidecarHealth());
@@ -324,6 +329,38 @@ export function App() {
   }, [bootstrap]);
 
   useEffect(() => installCrashLogger(), []);
+  useEffect(() => installTechnicalLogger(), []);
+
+  useEffect(() => {
+    if (!ipcAvailable) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onSidecarStatus((event) => {
+      const wasRunning = runningRef.current;
+      runningRef.current = event.running;
+      if (event.running && wasRunning === false) {
+        pushLog("success", "Moteur local redémarré.");
+      } else if (!event.running && wasRunning !== false) {
+        pushLog("error", event.error ?? "Moteur local arrêté.");
+      }
+      setStatus((current) => ({
+        running: event.running,
+        pid: event.running ? current?.pid : undefined,
+        error: event.error ?? undefined,
+      }));
+      if (event.running) void refreshStatus().catch(() => undefined);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [pushLog, refreshStatus]);
 
   useEffect(() => {
     const handleOnline = () => setOnline(true);
@@ -356,6 +393,10 @@ export function App() {
   useEffect(() => {
     setNarration("");
   }, [activeProject?.id, data?.run?.id]);
+
+  useEffect(() => {
+    if (!error) setErrorAction(null);
+  }, [error]);
 
   useEffect(() => {
     setSandboxProposal(null);
@@ -551,8 +592,10 @@ export function App() {
         }
         return result;
       } catch (reason) {
-        setError(humanize(reason));
-        pushLog("error", humanize(reason));
+        const failure = toIpcError(reason);
+        setError(failure.message);
+        setErrorAction(failure.action);
+        pushLog("error", `${failure.message} (${failure.detail})`);
         return null;
       } finally {
         setBusy(false);
@@ -835,6 +878,22 @@ export function App() {
         </InlineAlert>
       ) : null}
 
+      {ipcAvailable && status && !status.running ? (
+        <InlineAlert tone="danger" title="Moteur local arrêté">
+          {status.error ?? "Le moteur de calcul ne répond plus."} Les actions qui en dépendent
+          échoueront jusqu'à son redémarrage.{" "}
+          <Button variant="ghost" size="small" onClick={() => void handleRestart()}>
+            Redémarrer le moteur
+          </Button>
+        </InlineAlert>
+      ) : null}
+
+      <ErrorBoundary
+        key={view}
+        scope={view}
+        onLeave={view === "projects" ? undefined : () => navigate("projects")}
+        leaveLabel="Revenir aux projets"
+      >
       {error && view === "settings" ? <InlineAlert tone="danger" title="Action impossible">{error}</InlineAlert> : null}
 
       {view === "projects" || !activeProject ? (
@@ -859,6 +918,7 @@ export function App() {
           roles={roles}
           busy={busy}
           error={error}
+          errorAction={errorAction}
           onSend={handleSend}
           onResume={handleResume}
           onOpenSettings={() => navigate("settings")}
@@ -960,6 +1020,8 @@ export function App() {
           onRestart={handleRestart}
         />
       ) : null}
+
+      </ErrorBoundary>
 
       {sandboxProposal && activeProject ? (
         <SandboxReviewPanel

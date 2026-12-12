@@ -109,10 +109,46 @@ import type {
   SurfacePartial,
   TemplateListResult,
 } from "@see/protocol";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { toIpcError } from "./errors";
 
 export const ipcAvailable = isTauri();
+
+/**
+ * Toute commande rejette avec une `IpcError` : `message` est lisible,
+ * `code`, `kind` et `detail` gardent l'erreur d'origine.
+ */
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return tauriInvoke<T>(command, args).catch((reason: unknown) => {
+    throw toIpcError(reason);
+  });
+}
+
+export interface SidecarStatusEvent {
+  running: boolean;
+  error: string | null;
+}
+
+/** Démarrages et arrêts du sidecar signalés par le shell. */
+export function onSidecarStatus(
+  handler: (status: SidecarStatusEvent) => void,
+): Promise<UnlistenFn> {
+  if (!ipcAvailable) return Promise.resolve(() => undefined);
+  return listen<SidecarStatusEvent>("sidecar:status", (event) => handler(event.payload));
+}
+
+/** Écrit dans le journal technique local ; le texte doit être déjà nettoyé. */
+export function uiLog(level: "info" | "warn" | "error", message: string): Promise<void> {
+  if (!ipcAvailable) return Promise.resolve();
+  return invoke<void>("ui_log", { level, message }).catch(() => undefined);
+}
+
+/** Dernières lignes du journal technique, pour l'export de diagnostic. */
+export function appLogTail(lines = 100): Promise<string[]> {
+  if (!ipcAvailable) return Promise.resolve([]);
+  return invoke<string[]>("app_log_tail", { lines });
+}
 
 export function getSidecarStatus(): Promise<SidecarStatus> {
   return invoke<SidecarStatus>("sidecar_status");

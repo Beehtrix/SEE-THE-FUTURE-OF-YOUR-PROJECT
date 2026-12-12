@@ -20,6 +20,8 @@ export interface DiagnosticInput {
   health: HealthResult | null;
   logs: DiagnosticLog[];
   crashes?: DiagnosticCrash[];
+  /** Dernières lignes du journal technique local (shell, sidecar, interface). */
+  fileLog?: string[];
   /** Noms à masquer : un diagnostic ne doit jamais contenir un projet. */
   projectNames?: string[];
   /** Injecté par les tests pour rendre la sortie déterministe. */
@@ -109,6 +111,7 @@ export function buildDiagnostic(input: DiagnosticInput): string {
       kind: entry.kind,
       message: scrub(entry.message),
     })),
+    fileLog: (input.fileLog ?? []).slice(-100).map(scrub),
   };
   return JSON.stringify(payload, null, 2);
 }
