@@ -8,6 +8,12 @@ et le versionnage sémantique.
 
 ### Ajouté
 
+- Fournisseur **Cloudflare Workers AI** : Account ID dans le profil, token dans
+  le trousseau, modèles lus dans le catalogue Cloudflare (appel d'outils
+  requis, modèles retirés exclus), `llama-4-scout` par défaut. Quota gratuit
+  épuisé, token refusé et modèle retiré produisent des messages lisibles
+  (ADR 0021).
+
 - Cockpit interactif : hypothèses, événements, surface 2D, recherche d'objectif
   et vue 3D avec repli 2D.
 - Simulation progressive reproductible : drafts réactifs, runs finaux de
