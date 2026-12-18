@@ -74,7 +74,11 @@ exports et explication déterministe.
 
 - Les projets, runs et versions restent sur votre machine.
 - **Réglages** → **Exporter le diagnostic** produit un JSON local nettoyé
-  (clés, chemins, courriels et noms de projets masqués).
+  (clés, chemins, courriels et noms de projets masqués), avec les dernières
+  lignes du journal technique.
+- Un **journal technique** local (`desktop.log`, 2 Mo maximum plus une archive)
+  consigne démarrages, arrêts et erreurs du moteur, sans contenu de projet.
+  Son emplacement est indiqué dans la politique de confidentialité.
 - Le **journal local des erreurs** est désactivé par défaut. S'il est activé,
   il reste local et limité à dix entrées.
 - Aucun envoi automatique n'existe dans cette version.
@@ -83,7 +87,7 @@ exports et explication déterministe.
 
 | Symptôme | Action |
 |---|---|
-| Sidecar arrêté | Réglages → Redémarrer, puis exporter le diagnostic |
+| Sidecar arrêté | Un bandeau le signale ; il redémarre seul. Sinon « Redémarrer le moteur », puis exporter le diagnostic |
 | Résultat absent | Vérifier qu'un run **final** terminé existe |
 | Export refusé | Le run doit être final, terminé et avoir un résultat détaillé |
 | Chiffres différents | Vérifier graine et version moteur avant de comparer |

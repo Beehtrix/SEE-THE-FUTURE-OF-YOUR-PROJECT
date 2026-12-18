@@ -21,6 +21,7 @@ import { ProvidersPanel } from "../components/ProvidersPanel";
 import { SandboxAuditPanel } from "../components/SandboxReviewPanel";
 import {
   agentTools,
+  appLogTail,
   deleteAgentPermission,
   listAgentPermissions,
   setAgentPermission,
@@ -131,7 +132,13 @@ export function SettingsScreen({
     }
   };
 
-  const exportDiagnostic = () => {
+  const exportDiagnostic = async () => {
+    let fileLog: string[] = [];
+    try {
+      fileLog = await appLogTail(100);
+    } catch (reason) {
+      onLog("error", `Journal technique illisible : ${String(reason)}`);
+    }
     const content = buildDiagnostic({
       appVersion: APP_VERSION,
       locale,
@@ -140,6 +147,7 @@ export function SettingsScreen({
       health,
       logs,
       crashes: readCrashEntries(),
+      fileLog,
       projectNames: [project.name],
     });
     if (
@@ -302,7 +310,7 @@ export function SettingsScreen({
               <Button variant="secondary" onClick={() => void onRestart()} disabled={disabled}>
                 Redémarrer
               </Button>
-              <Button variant="primary" onClick={exportDiagnostic}>
+              <Button variant="primary" onClick={() => void exportDiagnostic()}>
                 Exporter le diagnostic
               </Button>
             </div>

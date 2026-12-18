@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from functools import wraps
 from typing import Any
 
-from agent_core import AgentError
+from agent_core import AgentError, scrub_secrets
 from providers import BudgetExceeded, ProviderError
 from pydantic import ValidationError
 from see_benchmarks.errors import BenchmarkError
@@ -1241,12 +1241,32 @@ class RpcServer:
         self._writer.send(payload, droppable=droppable)
 
 
-def main() -> int:
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+class ScrubbingFormatter(logging.Formatter):
+    """Masque clés et jetons, y compris dans les tracebacks.
+
+    stderr est recopié par le shell dans le journal technique local : rien de
+    secret ne doit y arriver.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return str(scrub_secrets(super().format(record)))
+
+
+def configure_logging() -> None:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        ScrubbingFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.INFO)
+    # httpx journalise chaque URL de requête au niveau INFO.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def main() -> int:
+    configure_logging()
     try:
         return RpcServer().serve()
     except KeyboardInterrupt:

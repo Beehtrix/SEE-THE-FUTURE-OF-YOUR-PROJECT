@@ -16,6 +16,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
+use crate::applog;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 // Le premier ping inclut les imports Python/NumPy sur la machine modeste.
 const PING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,10 +40,51 @@ pub struct SidecarStatus {
     pub error: Option<String>,
 }
 
+/// Code JSON-RPC des erreurs nées dans le shell (et non dans le sidecar).
+/// Le motif précis est dans `data.code`.
+pub const SHELL_ERROR: i64 = -32100;
+
+/// Erreur transmise à l'interface, au format `JSONRPCErrorObject` du protocole.
+#[derive(Debug, Clone, Serialize)]
+pub struct IpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl IpcError {
+    pub fn shell(kind: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: SHELL_ERROR,
+            message: message.into(),
+            data: Some(json!({ "code": kind })),
+        }
+    }
+
+    fn from_rpc(error: &Value) -> Self {
+        Self {
+            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("erreur JSON-RPC")
+                .to_string(),
+            data: error.get("data").cloned().filter(|data| !data.is_null()),
+        }
+    }
+}
+
+impl std::fmt::Display for IpcError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 #[derive(Debug)]
 enum RpcOutcome {
     Result(Value),
-    Error(String),
+    Error(IpcError),
 }
 
 struct PendingRequest {
@@ -104,13 +147,7 @@ impl Dispatcher {
                 .and_then(|mut pending| pending.remove(&id));
             if let Some(pending) = pending {
                 let outcome = match message.get("error") {
-                    Some(error) => RpcOutcome::Error(
-                        error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("erreur JSON-RPC")
-                            .to_string(),
-                    ),
+                    Some(error) => RpcOutcome::Error(IpcError::from_rpc(error)),
                     None => {
                         RpcOutcome::Result(message.get("result").cloned().unwrap_or(Value::Null))
                     }
@@ -140,17 +177,17 @@ impl Dispatcher {
     fn emit_status(&self, running: bool, error: Option<String>) {
         let app = self.app.lock().ok().and_then(|app| app.clone());
         if let Some(app) = app {
-            let _ = app.emit(
-                STATUS_EVENT,
-                json!({ "running": running, "error": error }),
-            );
+            let _ = app.emit(STATUS_EVENT, json!({ "running": running, "error": error }));
         }
     }
 
     fn fail_all_pending(&self, message: &str) {
         if let Ok(mut pending) = self.pending.lock() {
             for (_, request) in pending.drain() {
-                let _ = request.sender.send(RpcOutcome::Error(message.to_string()));
+                let _ = request.sender.send(RpcOutcome::Error(IpcError::shell(
+                    "sidecar_stopped",
+                    message,
+                )));
             }
         }
     }
@@ -164,7 +201,10 @@ impl Dispatcher {
                 .collect();
             for id in ids {
                 if let Some(request) = pending.remove(&id) {
-                    let _ = request.sender.send(RpcOutcome::Error(message.to_string()));
+                    let _ = request.sender.send(RpcOutcome::Error(IpcError::shell(
+                        "sidecar_stopped",
+                        message,
+                    )));
                 }
             }
         }
@@ -220,6 +260,20 @@ impl SidecarHandle {
 
     pub fn supervision_enabled(&self) -> bool {
         self.supervised.load(Ordering::SeqCst)
+    }
+
+    pub fn set_supervision(&self, enabled: bool) {
+        self.supervised.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Signale à l'interface un arrêt que la supervision ne corrigera pas.
+    pub fn report_failure(&self, message: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_error = Some(message.to_string());
+        }
+        applog::write("shell", "ERROR", message);
+        self.dispatcher
+            .emit_status(false, Some(message.to_string()));
     }
 
     pub fn status(&self) -> SidecarStatus {
@@ -296,6 +350,7 @@ impl SidecarHandle {
 
         let mut child = process.spawn().map_err(|error| {
             let message = format!("impossible de démarrer le sidecar ({program}): {error}");
+            applog::write("shell", "ERROR", &message);
             state.last_error = Some(message.clone());
             message
         })?;
@@ -325,14 +380,20 @@ impl SidecarHandle {
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    eprintln!("[sidecar] {line}");
+                    applog::write("sidecar", "", &line);
                 }
             });
         }
+        applog::write(
+            "shell",
+            "INFO",
+            &format!("sidecar démarré (génération {generation})"),
+        );
+        self.dispatcher.emit_status(true, None);
         Ok(())
     }
 
-    pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, IpcError> {
         self.request_with_timeout(method, params, timeout_for(method))
     }
 
@@ -341,20 +402,21 @@ impl SidecarHandle {
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, String> {
-        self.ensure_running()?;
+    ) -> Result<Value, IpcError> {
+        let unavailable = |message: String| IpcError::shell("sidecar_unavailable", message);
+        self.ensure_running().map_err(unavailable)?;
 
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let generation = self
             .state
             .lock()
-            .map_err(|error| format!("état du sidecar indisponible: {error}"))?
+            .map_err(|error| unavailable(format!("état du sidecar indisponible: {error}")))?
             .generation;
         let (sender, receiver) = mpsc::channel();
         self.dispatcher
             .pending
             .lock()
-            .map_err(|error| format!("registre des requêtes indisponible: {error}"))?
+            .map_err(|error| unavailable(format!("registre des requêtes indisponible: {error}")))?
             .insert(id, PendingRequest { generation, sender });
 
         let payload = json!({
@@ -366,19 +428,35 @@ impl SidecarHandle {
 
         if let Err(error) = self.write_value(&payload) {
             self.forget_pending(id);
-            return Err(error);
+            return Err(unavailable(error));
         }
 
         match receiver.recv_timeout(timeout) {
             Ok(RpcOutcome::Result(result)) => Ok(result),
-            Ok(RpcOutcome::Error(message)) => Err(message),
+            Ok(RpcOutcome::Error(error)) => {
+                if error.code == -32603 {
+                    applog::write("shell", "ERROR", &format!("{method}: {}", error.message));
+                }
+                Err(error)
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.forget_pending(id);
-                Err(format!("timeout en attendant la réponse à « {method} »"))
+                applog::write(
+                    "shell",
+                    "WARN",
+                    &format!("{method}: pas de réponse après {} s", timeout.as_secs()),
+                );
+                Err(IpcError::shell(
+                    "timeout",
+                    format!("timeout en attendant la réponse à « {method} »"),
+                ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.forget_pending(id);
-                Err("le sidecar s'est arrêté".to_string())
+                Err(IpcError::shell(
+                    "sidecar_stopped",
+                    "le sidecar s'est arrêté",
+                ))
             }
         }
     }
@@ -406,7 +484,11 @@ impl SidecarHandle {
         });
         let _ = self.write_value(&request);
 
-        let child = self.state.lock().ok().and_then(|mut state| state.child.take());
+        let child = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.child.take());
         if let Some(mut child) = child {
             let start = Instant::now();
             loop {
@@ -433,8 +515,7 @@ impl SidecarHandle {
     }
 
     fn write_value(&self, payload: &Value) -> Result<(), String> {
-        let mut line =
-            serde_json::to_vec(payload).map_err(|error| format!("JSON: {error}"))?;
+        let mut line = serde_json::to_vec(payload).map_err(|error| format!("JSON: {error}"))?;
         line.push(b'\n');
         let mut writer = self
             .writer
@@ -466,14 +547,19 @@ impl SidecarHandle {
                     Ok(line) if line.trim().is_empty() => continue,
                     Ok(line) => match serde_json::from_str::<Value>(&line) {
                         Ok(value) => dispatcher.dispatch(value),
-                        Err(error) => eprintln!("[sidecar] message JSON invalide: {error}"),
+                        Err(error) => applog::write(
+                            "shell",
+                            "WARN",
+                            &format!("message JSON invalide du sidecar: {error}"),
+                        ),
                     },
                     Err(error) => {
-                        eprintln!("[sidecar] lecture stdout: {error}");
+                        applog::write("shell", "ERROR", &format!("lecture stdout: {error}"));
                         break;
                     }
                 }
             }
+            applog::write("shell", "ERROR", "le sidecar s'est arrêté (fin de stdout)");
             dispatcher.fail_pending_generation(generation, "le sidecar s'est arrêté");
             dispatcher.emit_status(false, Some("le sidecar s'est arrêté".to_string()));
         });
@@ -588,8 +674,12 @@ impl SidecarManager {
         self.handle.ensure_running()
     }
 
+    pub fn enable_supervision(&self) {
+        self.handle.set_supervision(true);
+    }
+
     #[cfg(test)]
-    pub fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, IpcError> {
         self.handle.request(method, params)
     }
 
@@ -669,7 +759,13 @@ mod tests {
             .pending
             .lock()
             .expect("registre verrouillable")
-            .insert(7, PendingRequest { generation: 0, sender });
+            .insert(
+                7,
+                PendingRequest {
+                    generation: 0,
+                    sender,
+                },
+            );
 
         handle.dispatcher.dispatch(json!({
             "jsonrpc": "2.0",
@@ -694,7 +790,13 @@ mod tests {
             .pending
             .lock()
             .expect("registre verrouillable")
-            .insert(3, PendingRequest { generation: 0, sender });
+            .insert(
+                3,
+                PendingRequest {
+                    generation: 0,
+                    sender,
+                },
+            );
 
         handle.dispatcher.dispatch(json!({
             "jsonrpc": "2.0",
@@ -703,7 +805,79 @@ mod tests {
         }));
 
         match receiver.recv_timeout(Duration::from_secs(1)) {
-            Ok(RpcOutcome::Error(message)) => assert!(message.contains("run inconnu")),
+            Ok(RpcOutcome::Error(error)) => {
+                assert_eq!(error.code, -32006);
+                assert!(error.message.contains("run inconnu"));
+            }
+            other => panic!("erreur attendue, reçu {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatcher_keeps_structured_error_data() {
+        let handle = SidecarHandle::new();
+        let (sender, receiver) = mpsc::channel();
+        handle
+            .dispatcher
+            .pending
+            .lock()
+            .expect("registre verrouillable")
+            .insert(
+                4,
+                PendingRequest {
+                    generation: 0,
+                    sender,
+                },
+            );
+
+        handle.dispatcher.dispatch(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": {
+                "code": -32003,
+                "message": "clé refusée",
+                "data": { "code": "auth_error", "retryable": false },
+            },
+        }));
+
+        match receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(RpcOutcome::Error(error)) => {
+                assert_eq!(error.code, -32003);
+                assert_eq!(
+                    error.data,
+                    Some(json!({ "code": "auth_error", "retryable": false }))
+                );
+            }
+            other => panic!("erreur attendue, reçu {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_requests_fail_with_a_stopped_code() {
+        let handle = SidecarHandle::new();
+        let (sender, receiver) = mpsc::channel();
+        handle
+            .dispatcher
+            .pending
+            .lock()
+            .expect("registre verrouillable")
+            .insert(
+                5,
+                PendingRequest {
+                    generation: 2,
+                    sender,
+                },
+            );
+
+        handle
+            .dispatcher
+            .fail_pending_generation(2, "le sidecar s'est arrêté");
+
+        match receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(RpcOutcome::Error(error)) => {
+                assert_eq!(error.code, SHELL_ERROR);
+                assert_eq!(error.data, Some(json!({ "code": "sidecar_stopped" })));
+            }
             other => panic!("erreur attendue, reçu {other:?}"),
         }
     }

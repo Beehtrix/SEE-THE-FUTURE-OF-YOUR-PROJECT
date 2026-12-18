@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -33,6 +33,8 @@ const ipc = vi.hoisted(() => ({
   deleteAgentPermission: vi.fn(),
   pingSidecar: vi.fn(),
   restartSidecar: vi.fn(),
+  onSidecarStatus: vi.fn(),
+  uiLog: vi.fn(),
 }));
 
 vi.mock("./lib/ipc", () => ipc);
@@ -72,6 +74,8 @@ beforeEach(() => {
   ipc.agentState.mockResolvedValue({ session });
   ipc.listRoles.mockResolvedValue({ assignments: [] });
   ipc.onSimulationProgress.mockResolvedValue(() => undefined);
+  ipc.onSidecarStatus.mockResolvedValue(() => undefined);
+  ipc.uiLog.mockResolvedValue(undefined);
   ipc.onSimulationEvent.mockResolvedValue(() => undefined);
   ipc.onAnalysisEvent.mockResolvedValue(() => undefined);
   ipc.startSurface.mockResolvedValue({ jobId: "surface-1", accepted: true });
@@ -87,6 +91,24 @@ beforeEach(() => {
 });
 
 describe("App — parcours critique", () => {
+  it("signale l'arrêt du moteur local puis son redémarrage", async () => {
+    let emit: (status: { running: boolean; error: string | null }) => void = () => undefined;
+    ipc.onSidecarStatus.mockImplementation(async (handler) => {
+      emit = handler;
+      return () => undefined;
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Monte Carlo local" });
+    await waitFor(() => expect(ipc.onSidecarStatus).toHaveBeenCalled());
+
+    act(() => emit({ running: false, error: "le sidecar s'est arrêté" }));
+    expect(await screen.findByText("Moteur local arrêté")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Redémarrer le moteur" })).toBeInTheDocument();
+
+    act(() => emit({ running: true, error: null }));
+    await waitFor(() => expect(screen.queryByText("Moteur local arrêté")).not.toBeInTheDocument());
+  });
+
   it("ouvre le scénario puis affiche les résultats après simulation", async () => {
     const user = userEvent.setup();
     render(<App />);

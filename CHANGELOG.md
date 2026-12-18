@@ -24,6 +24,11 @@ et le versionnage sémantique.
 - Diagnostic local exportable, avec masquage des clés, chemins, courriels et
   noms de projets.
 - Journal local des erreurs, désactivé par défaut, sans envoi réseau.
+- Journal technique local toujours actif (`desktop.log`, rotation à 2 Mo),
+  nettoyé des clés et du dossier personnel, inclus dans l'export de diagnostic ;
+  la politique de confidentialité est mise à jour en conséquence.
+- Bandeau « Moteur local arrêté » et redémarrage automatique du sidecar dès le
+  lancement, suspendu après cinq arrêts en une minute.
 - Écran « À propos » : versions, licence MIT, mentions de transparence et
   résumé de confidentialité/CGU.
 
@@ -36,6 +41,12 @@ et le versionnage sémantique.
 
 ### Corrigé
 
+- L'interface ne se fige plus pendant un appel IA, le sidecar continue de
+  servir les autres requêtes, et un message non envoyé n'est plus perdu.
+- Une exception d'affichage n'aboutit plus à un écran blanc : un message
+  permet de réafficher l'écran ou de revenir aux projets.
+- Les erreurs fournisseur, budget, délai et arrêt du moteur sont affichées en
+  langage clair, avec accès direct aux réglages quand c'est utile.
 - `protocol:check` ne signale plus de faux écart sur Windows : les fichiers
   générés sont comparés après normalisation des fins de ligne et déclarés en
   `eol=lf` dans `.gitattributes`.

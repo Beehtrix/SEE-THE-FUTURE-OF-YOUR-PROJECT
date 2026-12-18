@@ -23,6 +23,8 @@ interface Props {
   roles: RoleName[];
   busy: boolean;
   error: string;
+  /** Action proposée avec l'erreur : ouvrir les réglages pour une clé ou un budget. */
+  errorAction?: "retry" | "settings" | null;
   /** Résout `true` si l'agent a répondu ; `false` si l'envoi a échoué. */
   onSend: (message: string) => Promise<boolean>;
   onResume: (approval: { tool: string; callId: string; decision: "allow" | "deny" | "always" }) => Promise<void>;
@@ -62,6 +64,7 @@ export function InterviewScreen({
   roles,
   busy,
   error,
+  errorAction = null,
   onSend,
   onResume,
   onOpenSettings,
@@ -149,7 +152,19 @@ export function InterviewScreen({
         </InlineAlert>
       ) : null}
 
-      {error ? <InlineAlert tone="danger" title="Action impossible">{error}</InlineAlert> : null}
+      {error ? (
+        <InlineAlert tone="danger" title="Action impossible">
+          {error}
+          {errorAction === "settings" ? (
+            <>
+              {" "}
+              <Button variant="ghost" size="small" onClick={onOpenSettings}>
+                Ouvrir les réglages
+              </Button>
+            </>
+          ) : null}
+        </InlineAlert>
+      ) : null}
 
       <Card className="chat-card">
         <CardHeader

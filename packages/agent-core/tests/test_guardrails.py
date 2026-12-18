@@ -103,3 +103,10 @@ def test_system_prompt_lists_canonical_benchmark_indicators() -> None:
         "(clés canoniques à utiliser telles quelles) : "
         "fixed_costs_monthly, unit_price."
     ) in prompt
+
+
+def test_scrub_secrets_masks_google_and_slack_keys() -> None:
+    text = "clé AIzaSyA1234567890abcdefghijklmnop et xoxb-1234567890-abcdef"
+    cleaned = scrub_secrets(text)
+    assert "AIzaSy" not in cleaned
+    assert "xoxb-" not in cleaned
