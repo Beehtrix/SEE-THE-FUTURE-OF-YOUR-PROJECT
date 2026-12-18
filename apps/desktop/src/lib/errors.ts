@@ -23,7 +23,8 @@ export class IpcError extends Error {
     const data = isRecord(error.data) ? error.data : null;
     const kind = typeof data?.code === "string" ? data.code : null;
     const retryAfter = typeof data?.retryAfter === "number" ? data.retryAfter : null;
-    const described = describe(error.code, kind, error.message, retryAfter);
+    const field = typeof data?.field === "string" ? data.field : null;
+    const described = describe(error.code, kind, error.message, retryAfter, field);
     super(described.message);
     this.name = "IpcError";
     this.code = error.code;
@@ -65,6 +66,7 @@ function describe(
   kind: string | null,
   raw: string,
   retryAfter: number | null,
+  field: string | null = null,
 ): Described {
   switch (kind) {
     case "auth_error":
@@ -101,9 +103,21 @@ function describe(
       };
     case "model_not_found":
       return {
-        message: "Le modèle configuré n'existe pas chez ce fournisseur. Choisissez-en un autre dans les réglages.",
+        message:
+          "Le modèle configuré n'existe pas ou a été retiré par le fournisseur. Choisissez-en un autre dans les réglages.",
         action: "settings",
       };
+    case "quota_exceeded":
+      return {
+        message:
+          "Le quota gratuit du jour de ce fournisseur est épuisé. Passez à une offre payante, changez de fournisseur dans les réglages ou utilisez un modèle local.",
+        action: "settings",
+      };
+    case "invalid_request":
+      if (field === "accountId") {
+        return { message: `${raw}.`, action: "settings" };
+      }
+      break;
     case "agent_configuration":
       return { message: `Configuration de l'agent incomplète : ${raw}`, action: "settings" };
     case "cancelled":

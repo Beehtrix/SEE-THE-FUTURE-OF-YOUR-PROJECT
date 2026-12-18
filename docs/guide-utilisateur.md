@@ -70,6 +70,24 @@ ni clé, ni chemin local, ni donnée personnelle.
 Sans fournisseur, tout le reste fonctionne : brief, simulation, résultats,
 exports et explication déterministe.
 
+### Cloudflare Workers AI
+
+1. Dans le tableau de bord Cloudflare : **AI** → **Workers AI** → **Use REST API**.
+   Créez un token « Workers AI » et copiez l'**Account ID**. Un token
+   personnalisé doit avoir les permissions `Workers AI - Read` et
+   `Workers AI - Edit`.
+2. Dans l'application, choisissez **Cloudflare Workers AI**, collez l'Account ID
+   et le token (rangé dans le trousseau).
+3. **Tester** liste les modèles du catalogue Cloudflare qui savent appeler des
+   outils, en commençant par ceux vérifiés avec l'agent :
+   `llama-4-scout` (par défaut, le plus rapide), `gpt-oss-120b` (qualité) et
+   `gpt-oss-20b` (le moins cher).
+
+Cloudflare offre un quota gratuit quotidien (remis à zéro à 00:00 UTC) ;
+au-delà, l'offre Workers Paid est nécessaire. Cloudflare retire régulièrement
+des modèles : si un modèle disparaît, l'application le signale et vous en
+choisissez un autre dans les réglages.
+
 ## 7. Données, diagnostic et support
 
 - Les projets, runs et versions restent sur votre machine.
@@ -92,5 +110,6 @@ exports et explication déterministe.
 | Export refusé | Le run doit être final, terminé et avoir un résultat détaillé |
 | Chiffres différents | Vérifier graine et version moteur avant de comparer |
 | Fournisseur en échec | Tester la connexion, vérifier la clé dans le trousseau |
+| Quota gratuit épuisé (Cloudflare) | Attendre 00:00 UTC, passer à Workers Paid ou changer de fournisseur |
 
 Les limites connues et les nouveautés sont listées dans `CHANGELOG.md`.

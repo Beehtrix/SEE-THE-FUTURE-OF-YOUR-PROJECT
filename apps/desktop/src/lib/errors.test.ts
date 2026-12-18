@@ -70,3 +70,25 @@ describe("annulation", () => {
     expect(error.action).toBeNull();
   });
 });
+
+describe("fournisseurs cloud", () => {
+  it("explique un quota gratuit épuisé et renvoie vers les réglages", () => {
+    const error = toIpcError({
+      code: -32003,
+      message: "quota gratuit quotidien du fournisseur épuisé",
+      data: { code: "quota_exceeded", provider: "cloudflare", retryable: false },
+    });
+    expect(error.message).toMatch(/quota gratuit du jour/);
+    expect(error.action).toBe("settings");
+  });
+
+  it("renvoie vers les réglages quand l'Account ID Cloudflare manque", () => {
+    const error = toIpcError({
+      code: -32003,
+      message: "Account ID Cloudflare manquant : renseignez-le dans le profil fournisseur",
+      data: { code: "invalid_request", field: "accountId", retryable: false },
+    });
+    expect(error.message).toMatch(/Account ID Cloudflare manquant/);
+    expect(error.action).toBe("settings");
+  });
+});

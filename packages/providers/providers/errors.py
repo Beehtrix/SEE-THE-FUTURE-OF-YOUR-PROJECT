@@ -17,6 +17,13 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"), "[redacted]"),
 )
 
+# Cloudflare signale un token refusé en HTTP 400 (codes 9106, 10000).
+_AUTH_MARKERS = ("authentication failed", "authentication error")
+_RETIRED_MODEL_MARKERS = ("has been deprecated", "no such model", "model not found")
+# Quota gratuit quotidien épuisé (Cloudflare 4006) : réessayer ne sert à rien avant
+# sa remise à zéro, ce n'est donc pas une simple limite de débit.
+_QUOTA_MARKERS = ("daily free allocation", "free allocation of")
+
 _CONTEXT_MARKERS = (
     "context length",
     "context window",
@@ -101,6 +108,10 @@ class BudgetExceeded(ProviderError):
     code = "budget_exceeded"
 
 
+class QuotaExceeded(ProviderError):
+    code = "quota_exceeded"
+
+
 def _error_message(body: str) -> str:
     try:
         payload = json.loads(body)
@@ -114,6 +125,15 @@ def _error_message(body: str) -> str:
             return error
         if isinstance(payload.get("message"), str):
             return payload["message"]
+        errors = payload.get("errors")
+        if isinstance(errors, list):
+            messages = [
+                str(item.get("message"))
+                for item in errors
+                if isinstance(item, dict) and item.get("message")
+            ]
+            if messages:
+                return "; ".join(messages)
     return body
 
 
@@ -126,7 +146,15 @@ def map_http_error(
 ) -> ProviderError:
     message = _error_message(body)
     lowered = message.lower()
-    if status in (401, 403):
+    if any(marker in lowered for marker in _QUOTA_MARKERS):
+        return QuotaExceeded(
+            "quota gratuit quotidien du fournisseur épuisé",
+            provider=provider,
+            status=status,
+        )
+    if status in (401, 403) or (
+        status == 400 and any(marker in lowered for marker in _AUTH_MARKERS)
+    ):
         return AuthError(
             "clé invalide ou accès refusé par le fournisseur",
             provider=provider,
@@ -142,6 +170,12 @@ def map_http_error(
     if status in (400, 413, 422) and any(marker in lowered for marker in _CONTEXT_MARKERS):
         return ContextOverflow(
             "contexte du modèle dépassé",
+            provider=provider,
+            status=status,
+        )
+    if status in (400, 404) and any(marker in lowered for marker in _RETIRED_MODEL_MARKERS):
+        return ModelNotFound(
+            f"modèle retiré ou inconnu chez le fournisseur : {message}",
             provider=provider,
             status=status,
         )

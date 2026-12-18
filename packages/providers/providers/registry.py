@@ -7,6 +7,8 @@ import httpx
 
 from .base import ProviderAdapter
 from .capabilities import MATRIX_VERSION
+from .cloudflare import BASE_URL_TEMPLATE as CLOUDFLARE_BASE_URL
+from .cloudflare import DEFAULT_MODEL as CLOUDFLARE_DEFAULT_MODEL
 from .errors import AuthError, InvalidRequest
 
 
@@ -87,6 +89,15 @@ _SPECS: tuple[ProviderSpec, ...] = (
         "https://api.groq.com/openai/v1",
         True,
         "llama-3.3-70b-versatile",
+    ),
+    ProviderSpec(
+        "cloudflare",
+        "Cloudflare Workers AI",
+        "cloudflare",
+        CLOUDFLARE_BASE_URL,
+        True,
+        CLOUDFLARE_DEFAULT_MODEL,
+        ("workers-ai", "cloudflare-workers-ai"),
     ),
     ProviderSpec(
         "together",
@@ -189,6 +200,16 @@ def create_adapter(
         from .openai_compatible import OpenAICompatibleAdapter
 
         return OpenAICompatibleAdapter(
+            spec.id,
+            effective_url,
+            clean_key,
+            client=client,
+            timeout=timeout,
+        )
+    if spec.kind == "cloudflare":
+        from .cloudflare import CloudflareWorkersAIAdapter
+
+        return CloudflareWorkersAIAdapter(
             spec.id,
             effective_url,
             clean_key,
