@@ -584,10 +584,6 @@ impl SidecarManager {
         self.handle.set_examples_dir(examples_dir);
     }
 
-    pub fn supervision_enabled(&self) -> bool {
-        self.handle.supervision_enabled()
-    }
-
     pub fn ensure_running(&self) -> Result<(), String> {
         self.handle.ensure_running()
     }
@@ -597,12 +593,9 @@ impl SidecarManager {
         self.handle.request(method, params)
     }
 
+    #[cfg(test)]
     pub fn status(&self) -> SidecarStatus {
         self.handle.status()
-    }
-
-    pub fn restart(&self) -> SidecarStatus {
-        self.handle.restart()
     }
 
     pub fn shutdown(&self) {

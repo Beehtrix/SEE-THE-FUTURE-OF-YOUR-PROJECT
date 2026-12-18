@@ -563,8 +563,9 @@ export function App() {
 
   const handleSend = useCallback(
     async (message: string) => {
-      if (!activeProject) return;
-      await runAgentTurn({ projectId: activeProject.id, message });
+      if (!activeProject) return false;
+      const result = await runAgentTurn({ projectId: activeProject.id, message });
+      return result !== null;
     },
     [activeProject, runAgentTurn],
   );

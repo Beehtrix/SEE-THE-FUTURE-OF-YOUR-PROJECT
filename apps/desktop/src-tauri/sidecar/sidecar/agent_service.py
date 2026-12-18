@@ -18,6 +18,7 @@ from agent_core import (
     default_registry,
     normalize_thread,
     role_for_state,
+    scrub_secrets,
     system_message,
     trim_messages,
     validate_state,
@@ -271,6 +272,15 @@ def _thread_has_pending(thread: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _is_retry_of_last_message(thread: list[dict[str, Any]], message: str) -> bool:
+    """Le dernier message est le même texte utilisateur resté sans réponse."""
+
+    if not thread:
+        return False
+    last = thread[-1]
+    return last.get("role") == "user" and last.get("content") == scrub_secrets(message)
+
+
 def _latest_result(
     store: ProjectStore, project_id: str
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -479,8 +489,15 @@ async def _run_turn(
 
     message = _optional_text(params, "message")
     thread = list(session.thread)
-    if message and not _thread_has_pending(thread):
-        thread.append({"role": "user", "content": message})
+    if (
+        message
+        and not _thread_has_pending(thread)
+        and not _is_retry_of_last_message(thread, message)
+    ):
+        thread.append({"role": "user", "content": scrub_secrets(message)})
+        # Enregistré avant l'appel au fournisseur : un échec réseau ou un
+        # timeout ne fait plus disparaître ce que l'utilisateur a écrit.
+        session = store.agent_sessions.upsert(project_id, state_name, role, thread)
     raw_approvals = params.get("approvals", [])
     if not isinstance(raw_approvals, list):
         raise StorageValidationError("approvals doit être une liste")

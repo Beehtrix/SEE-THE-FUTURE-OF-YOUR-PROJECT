@@ -14,6 +14,7 @@ import {
   TextareaField,
 } from "@see/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { clearDraftIfUnchanged, mergeUnsent, readDraft, writeDraft } from "../lib/drafts";
 
 interface Props {
   project: Project;
@@ -22,7 +23,8 @@ interface Props {
   roles: RoleName[];
   busy: boolean;
   error: string;
-  onSend: (message: string) => Promise<void>;
+  /** Résout `true` si l'agent a répondu ; `false` si l'envoi a échoué. */
+  onSend: (message: string) => Promise<boolean>;
   onResume: (approval: { tool: string; callId: string; decision: "allow" | "deny" | "always" }) => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -64,8 +66,10 @@ export function InterviewScreen({
   onResume,
   onOpenSettings,
 }: Props) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftState] = useState(() => readDraft(project.id));
   const [queued, setQueued] = useState<string | null>(null);
+  const [restored, setRestored] = useState(false);
+  const projectId = project.id;
   const bottomRef = useRef<HTMLDivElement>(null);
   const messages = useMemo(
     () =>
@@ -77,18 +81,44 @@ export function InterviewScreen({
   );
 
   useEffect(() => {
+    setDraftState(readDraft(projectId));
+    setRestored(false);
+  }, [projectId]);
+
+  const setDraft = (text: string) => {
+    setDraftState(text);
+    setRestored(false);
+    writeDraft(projectId, text);
+  };
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length, queued, pending.length]);
 
   const send = async () => {
     const text = draft.trim();
     if (!text || busy) return;
-    setDraft("");
+    // Le texte reste en stockage tant que l'agent n'a pas répondu : un échec
+    // ou un changement d'écran pendant l'attente ne le fait pas disparaître.
+    writeDraft(projectId, text);
+    setDraftState("");
+    setRestored(false);
     setQueued(text);
+    let delivered = false;
     try {
-      await onSend(text);
+      delivered = await onSend(text);
     } finally {
       setQueued(null);
+      if (delivered) {
+        clearDraftIfUnchanged(projectId, text);
+      } else {
+        setDraftState((current) => {
+          const merged = mergeUnsent(text, current);
+          writeDraft(projectId, merged);
+          return merged;
+        });
+        setRestored(true);
+      }
     }
   };
 
@@ -227,7 +257,11 @@ export function InterviewScreen({
             onChange={setDraft}
             rows={3}
             placeholder="Décrivez votre idée, vos clients, vos contraintes…"
-            hint="L'agent répond et met à jour le brief après validation des outils."
+            hint={
+              restored
+                ? "Votre message n'a pas été envoyé : il est conservé ici, vous pouvez réessayer."
+                : "L'agent répond et met à jour le brief après validation des outils."
+            }
           />
           <Button onClick={send} disabled={busy || !draft.trim() || pending.length > 0}>
             Envoyer

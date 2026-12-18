@@ -2,57 +2,96 @@ mod keychain;
 mod sidecar;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use sidecar::{SidecarManager, SidecarStatus};
+use sidecar::{SidecarHandle, SidecarManager, SidecarStatus};
 use tauri::Manager;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
-fn start_supervisor(handle: tauri::AppHandle) {
+type ManagerState<'a> = tauri::State<'a, Mutex<SidecarManager>>;
+
+/// Le verrou du manager ne protège que la copie du handle : il n'est jamais
+/// tenu pendant l'attente d'une réponse du sidecar.
+fn sidecar_handle(state: &ManagerState<'_>) -> Result<Arc<SidecarHandle>, String> {
+    Ok(state.lock().map_err(|error| error.to_string())?.handle())
+}
+
+/// Exécute un travail bloquant (attente du sidecar, trousseau) hors du thread
+/// principal : une commande Tauri synchrone y tournerait et figerait la
+/// fenêtre pendant toute la durée d'un appel IA.
+async fn off_main_thread<T, F>(job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(job)
+        .await
+        .map_err(|error| format!("tâche interrompue: {error}"))?
+}
+
+async fn sidecar_request(
+    state: &ManagerState<'_>,
+    method: impl Into<String>,
+    params: Value,
+) -> Result<Value, String> {
+    let handle = sidecar_handle(state)?;
+    let method = method.into();
+    off_main_thread(move || handle.request(&method, params)).await
+}
+
+/// Variante qui lit la clé API dans le trousseau avant l'appel, sur le même
+/// thread de travail.
+async fn sidecar_request_with_key(
+    state: &ManagerState<'_>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, String> {
+    let handle = sidecar_handle(state)?;
+    off_main_thread(move || handle.request(method, inject_api_key(params)?)).await
+}
+
+fn start_supervisor(app: tauri::AppHandle) {
+    let sidecar = match app.state::<Mutex<SidecarManager>>().lock() {
+        Ok(manager) => manager.handle(),
+        Err(error) => {
+            eprintln!("[sidecar] supervision indisponible: {error}");
+            return;
+        }
+    };
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(2));
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             break;
         }
-
-        let state = handle.state::<Mutex<SidecarManager>>();
-        let locked = state.lock();
-        if let Ok(manager) = locked {
-            if manager.supervision_enabled() && !manager.status().running {
-                if let Err(error) = manager.ensure_running() {
-                    eprintln!("[sidecar] redémarrage automatique impossible: {error}");
-                }
+        if sidecar.supervision_enabled() && !sidecar.status().running {
+            if let Err(error) = sidecar.ensure_running() {
+                eprintln!("[sidecar] redémarrage automatique impossible: {error}");
             }
         }
     });
 }
 
 #[tauri::command]
-fn sidecar_status(state: tauri::State<'_, Mutex<SidecarManager>>) -> Result<SidecarStatus, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    Ok(handle.status())
+async fn sidecar_status(state: ManagerState<'_>) -> Result<SidecarStatus, String> {
+    let handle = sidecar_handle(&state)?;
+    off_main_thread(move || Ok(handle.status())).await
 }
 
 #[tauri::command]
-fn sidecar_health(state: tauri::State<'_, Mutex<SidecarManager>>) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("health", json!({}))
+async fn sidecar_health(state: ManagerState<'_>) -> Result<Value, String> {
+    sidecar_request(&state, "health", json!({})).await
 }
 
 #[tauri::command]
-fn sidecar_ping(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    echo: Option<String>,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
+async fn sidecar_ping(state: ManagerState<'_>, echo: Option<String>) -> Result<Value, String> {
     let params = match echo {
         Some(echo) => json!({ "echo": echo }),
         None => json!({}),
     };
-    handle.request("ping", params)
+    sidecar_request(&state, "ping", params).await
 }
 
 fn inject_api_key(params: Value) -> Result<Value, String> {
@@ -111,125 +150,6 @@ const BENCHMARK_METHODS: &[&str] = &[
     "benchmark.pack.import",
 ];
 
-#[tauri::command]
-fn project_list(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    include_archived: Option<bool>,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(
-        "project.list",
-        json!({ "includeArchived": include_archived.unwrap_or(false) }),
-    )
-}
-
-#[tauri::command]
-fn project_create(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    name: String,
-    description: Option<String>,
-    currency: Option<String>,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(
-        "project.create",
-        json!({
-            "name": name,
-            "description": description.unwrap_or_default(),
-            "currency": currency.unwrap_or_else(|| "XOF".into()),
-        }),
-    )
-}
-
-#[tauri::command]
-fn project_create_from_template(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    template_id: String,
-    name: Option<String>,
-    currency: Option<String>,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    let mut params = json!({ "templateId": template_id });
-    if let Some(name) = name {
-        params["name"] = json!(name);
-    }
-    if let Some(currency) = currency {
-        params["currency"] = json!(currency);
-    }
-    handle.request("project.createFromTemplate", params)
-}
-
-#[tauri::command]
-fn template_list(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("template.list", json!({}))
-}
-
-#[tauri::command]
-fn report_build(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("report.build", params)
-}
-
-#[tauri::command]
-fn report_build_pdf(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("report.buildPdf", params)
-}
-
-#[tauri::command]
-fn project_data(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("project.data", params)
-}
-
-#[tauri::command]
-fn project_brief_save(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("project.brief.save", params)
-}
-
-#[tauri::command]
-fn project_scenario_save(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("project.scenario.save", params)
-}
-
-#[tauri::command]
-fn project_scenario_branch(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("project.scenario.branch", params)
-}
-
-#[tauri::command]
-fn project_simulate(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("project.simulate", params)
-}
-
 const PROJECT_CALL_METHODS: &[&str] = &[
     "project.scenario.list",
     "project.scenario.get",
@@ -245,38 +165,131 @@ const PROJECT_CALL_METHODS: &[&str] = &[
     "project.version.delete",
 ];
 
+async fn allowed_call(
+    state: &ManagerState<'_>,
+    allowed: &[&str],
+    family: &str,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    if !allowed.contains(&method.as_str()) {
+        return Err(format!("méthode {family} non autorisée: {method}"));
+    }
+    sidecar_request(state, method, params).await
+}
+
+#[tauri::command]
+async fn project_list(
+    state: ManagerState<'_>,
+    include_archived: Option<bool>,
+) -> Result<Value, String> {
+    sidecar_request(
+        &state,
+        "project.list",
+        json!({ "includeArchived": include_archived.unwrap_or(false) }),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn project_create(
+    state: ManagerState<'_>,
+    name: String,
+    description: Option<String>,
+    currency: Option<String>,
+) -> Result<Value, String> {
+    sidecar_request(
+        &state,
+        "project.create",
+        json!({
+            "name": name,
+            "description": description.unwrap_or_default(),
+            "currency": currency.unwrap_or_else(|| "XOF".into()),
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn project_create_from_template(
+    state: ManagerState<'_>,
+    template_id: String,
+    name: Option<String>,
+    currency: Option<String>,
+) -> Result<Value, String> {
+    let mut params = json!({ "templateId": template_id });
+    if let Some(name) = name {
+        params["name"] = json!(name);
+    }
+    if let Some(currency) = currency {
+        params["currency"] = json!(currency);
+    }
+    sidecar_request(&state, "project.createFromTemplate", params).await
+}
+
+#[tauri::command]
+async fn template_list(state: ManagerState<'_>) -> Result<Value, String> {
+    sidecar_request(&state, "template.list", json!({})).await
+}
+
+#[tauri::command]
+async fn report_build(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "report.build", params).await
+}
+
+#[tauri::command]
+async fn report_build_pdf(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "report.buildPdf", params).await
+}
+
+#[tauri::command]
+async fn project_data(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "project.data", params).await
+}
+
+#[tauri::command]
+async fn project_brief_save(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "project.brief.save", params).await
+}
+
+#[tauri::command]
+async fn project_scenario_save(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "project.scenario.save", params).await
+}
+
+#[tauri::command]
+async fn project_scenario_branch(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "project.scenario.branch", params).await
+}
+
+#[tauri::command]
+async fn project_simulate(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "project.simulate", params).await
+}
+
 /// Passerelle explicite pour les méthodes de gestion de branches et versions.
 /// Seules les méthodes listées sont joignables : le shell n'expose pas le
 /// dispatcher JSON-RPC complet à l'interface.
 #[tauri::command]
-fn project_call(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn project_call(
+    state: ManagerState<'_>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    if !PROJECT_CALL_METHODS.contains(&method.as_str()) {
-        return Err(format!("méthode projet non autorisée: {method}"));
-    }
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(&method, params)
+    allowed_call(&state, PROJECT_CALL_METHODS, "projet", method, params).await
 }
 
 #[tauri::command]
-fn simulation_start(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.start", params)
+async fn simulation_start(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.start", params).await
 }
 
 #[tauri::command]
-fn simulation_cancel(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn simulation_cancel(
+    state: ManagerState<'_>,
     run_id: Option<String>,
     job_id: Option<String>,
 ) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
     let mut params = json!({});
     if let Some(run_id) = run_id {
         params["runId"] = Value::String(run_id);
@@ -284,95 +297,58 @@ fn simulation_cancel(
     if let Some(job_id) = job_id {
         params["jobId"] = Value::String(job_id);
     }
-    handle.request("simulation.cancel", params)
+    sidecar_request(&state, "simulation.cancel", params).await
 }
 
 #[tauri::command]
-fn simulation_surface(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.surface", params)
+async fn simulation_surface(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.surface", params).await
 }
 
 #[tauri::command]
-fn simulation_goalseek(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.goalseek", params)
+async fn simulation_goalseek(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.goalseek", params).await
 }
 
 #[tauri::command]
-fn simulation_trajectories(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.trajectories", params)
+async fn simulation_trajectories(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.trajectories", params).await
 }
 
 #[tauri::command]
-fn simulation_run_params(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.run_params", params)
+async fn simulation_run_params(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.run_params", params).await
 }
 
 #[tauri::command]
-fn simulation_provenance(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.provenance", params)
+async fn simulation_provenance(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "simulation.provenance", params).await
 }
 
 #[tauri::command]
-fn simulation_explain(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let params = inject_api_key(params)?;
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("simulation.explain", params)
+async fn simulation_explain(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request_with_key(&state, "simulation.explain", params).await
 }
 
 #[tauri::command]
-fn provider_call(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn provider_call(
+    state: ManagerState<'_>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    if !PROVIDER_METHODS.contains(&method.as_str()) {
-        return Err(format!("méthode fournisseur non autorisée: {method}"));
-    }
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(&method, params)
+    allowed_call(&state, PROVIDER_METHODS, "fournisseur", method, params).await
 }
 
 #[tauri::command]
-fn agent_call(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn agent_call(
+    state: ManagerState<'_>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    if !AGENT_METHODS.contains(&method.as_str()) {
-        return Err(format!("méthode agent non autorisée: {method}"));
-    }
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(&method, params)
+    allowed_call(&state, AGENT_METHODS, "agent", method, params).await
 }
 
-#[tauri::command]
-fn agent_turn(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
+fn run_agent_turn(handle: &SidecarHandle, params: Value) -> Result<Value, String> {
     let project_id = params
         .get("projectId")
         .and_then(Value::as_str)
@@ -382,7 +358,6 @@ fn agent_turn(
         prepare["role"] = role.clone();
     }
 
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
     let prepared = handle.request("agent.prepare", prepare)?;
     let mut object = params
         .as_object()
@@ -403,62 +378,54 @@ fn agent_turn(
 }
 
 #[tauri::command]
-fn sandbox_call(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn agent_turn(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    let handle = sidecar_handle(&state)?;
+    off_main_thread(move || run_agent_turn(&handle, params)).await
+}
+
+#[tauri::command]
+async fn sandbox_call(
+    state: ManagerState<'_>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    if !SANDBOX_METHODS.contains(&method.as_str()) {
-        return Err(format!("méthode sandbox non autorisée: {method}"));
-    }
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(&method, params)
+    allowed_call(&state, SANDBOX_METHODS, "sandbox", method, params).await
 }
 
 #[tauri::command]
-fn benchmark_call(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+async fn benchmark_call(
+    state: ManagerState<'_>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    if !BENCHMARK_METHODS.contains(&method.as_str()) {
-        return Err(format!("méthode benchmark non autorisée: {method}"));
-    }
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request(&method, params)
+    allowed_call(&state, BENCHMARK_METHODS, "benchmark", method, params).await
 }
 
 #[tauri::command]
-fn provider_key_set(keychain_ref: String, secret: String) -> Result<(), String> {
-    keychain::set_secret(&keychain_ref, &secret)
+async fn provider_key_set(keychain_ref: String, secret: String) -> Result<(), String> {
+    off_main_thread(move || keychain::set_secret(&keychain_ref, &secret)).await
 }
 
 #[tauri::command]
-fn provider_key_status(keychain_ref: String) -> Result<bool, String> {
-    Ok(keychain::get_secret(&keychain_ref)?.is_some())
+async fn provider_key_status(keychain_ref: String) -> Result<bool, String> {
+    off_main_thread(move || Ok(keychain::get_secret(&keychain_ref)?.is_some())).await
 }
 
 #[tauri::command]
-fn provider_key_delete(keychain_ref: String) -> Result<(), String> {
-    keychain::delete_secret(&keychain_ref)
+async fn provider_key_delete(keychain_ref: String) -> Result<(), String> {
+    off_main_thread(move || keychain::delete_secret(&keychain_ref)).await
 }
 
 #[tauri::command]
-fn provider_profile_save(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("provider.profile.save", params)
+async fn provider_profile_save(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request(&state, "provider.profile.save", params).await
 }
 
-#[tauri::command]
-fn provider_profile_delete(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
+fn delete_profile(
+    handle: &SidecarHandle,
     project_id: String,
     profile_id: String,
 ) -> Result<Value, String> {
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
     let listing = handle.request("provider.profile.list", json!({ "projectId": project_id }))?;
     if let Some(reference) = listing
         .get("profiles")
@@ -480,48 +447,44 @@ fn provider_profile_delete(
 }
 
 #[tauri::command]
-fn provider_test(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
+async fn provider_profile_delete(
+    state: ManagerState<'_>,
+    project_id: String,
+    profile_id: String,
 ) -> Result<Value, String> {
-    let params = inject_api_key(params)?;
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("provider.test", params)
+    let handle = sidecar_handle(&state)?;
+    off_main_thread(move || delete_profile(&handle, project_id, profile_id)).await
 }
 
 #[tauri::command]
-fn provider_models(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let params = inject_api_key(params)?;
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("provider.models", params)
+async fn provider_test(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request_with_key(&state, "provider.test", params).await
 }
 
 #[tauri::command]
-fn provider_chat(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-    params: Value,
-) -> Result<Value, String> {
-    let params = inject_api_key(params)?;
-    let handle = state.lock().map_err(|error| error.to_string())?.handle();
-    handle.request("provider.chat", params)
+async fn provider_models(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request_with_key(&state, "provider.models", params).await
 }
 
 #[tauri::command]
-fn sidecar_restart(
-    state: tauri::State<'_, Mutex<SidecarManager>>,
-) -> Result<SidecarStatus, String> {
-    let manager = state.lock().map_err(|error| error.to_string())?;
-    Ok(manager.restart())
+async fn provider_chat(state: ManagerState<'_>, params: Value) -> Result<Value, String> {
+    sidecar_request_with_key(&state, "provider.chat", params).await
 }
 
 #[tauri::command]
-fn sidecar_shutdown(state: tauri::State<'_, Mutex<SidecarManager>>) -> Result<(), String> {
-    let manager = state.lock().map_err(|error| error.to_string())?;
-    manager.shutdown();
-    Ok(())
+async fn sidecar_restart(state: ManagerState<'_>) -> Result<SidecarStatus, String> {
+    let handle = sidecar_handle(&state)?;
+    off_main_thread(move || Ok(handle.restart())).await
+}
+
+#[tauri::command]
+async fn sidecar_shutdown(state: ManagerState<'_>) -> Result<(), String> {
+    let handle = sidecar_handle(&state)?;
+    off_main_thread(move || {
+        handle.shutdown();
+        Ok(())
+    })
+    .await
 }
 
 pub fn run() {
@@ -534,7 +497,7 @@ pub fn run() {
                 match app.path().app_data_dir() {
                     Ok(data_dir) => manager.set_data_dir(data_dir),
                     Err(error) => {
-                        eprintln!("[sidecar] rǸpertoire de donnǸes indisponible: {error}")
+                        eprintln!("[sidecar] répertoire de données indisponible: {error}")
                     }
                 }
                 if let Ok(resource_dir) = app.path().resource_dir() {
