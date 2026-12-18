@@ -178,6 +178,7 @@ const AGENT_METHODS: &[&str] = &[
     "agent.state",
     "agent.start",
     "agent.reset",
+    "agent.cancel",
     "agent.permission.list",
     "agent.permission.set",
     "agent.permission.delete",

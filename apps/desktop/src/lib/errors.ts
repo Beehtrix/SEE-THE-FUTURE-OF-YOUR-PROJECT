@@ -106,6 +106,8 @@ function describe(
       };
     case "agent_configuration":
       return { message: `Configuration de l'agent incomplète : ${raw}`, action: "settings" };
+    case "cancelled":
+      return { message: "Réponse annulée.", action: null };
     case "agent_busy":
       return {
         message: "L'agent répond déjà à un message pour ce projet. Patientez quelques instants.",

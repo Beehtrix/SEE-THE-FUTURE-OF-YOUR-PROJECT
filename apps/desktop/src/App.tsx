@@ -64,6 +64,7 @@ import {
   agentTurn,
   buildReport,
   buildReportPdf,
+  cancelAgentTurn,
   createProject,
   createProjectFromTemplate,
   deleteAgentPermission,
@@ -128,6 +129,13 @@ const DEMO_TEMPLATE_ID = "retail-depot-brazzaville";
 
 function timestamp(): string {
   return new Date().toLocaleTimeString("fr-FR", { hour12: false });
+}
+
+function newTurnId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function humanize(reason: unknown): string {
@@ -201,6 +209,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorAction, setErrorAction] = useState<ErrorAction>(null);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [locale, setLocale] = useState<"fr" | "en">(() =>
     localStorage.getItem("seefuture.locale") === "en" ? "en" : "fr",
@@ -558,10 +567,12 @@ export function App() {
   const runAgentTurn = useCallback(
     async (params: AgentTurnParams) => {
       if (!activeProject) return null;
+      const turnId = params.turnId ?? newTurnId();
       setBusy(true);
       setError("");
+      setActiveTurnId(turnId);
       try {
-        const result = await agentTurn(params);
+        const result = await agentTurn({ ...params, turnId });
         setSession(result.session);
         setPending(result.pendingPermissions);
         await refreshWorkspace(activeProject.id);
@@ -593,11 +604,16 @@ export function App() {
         return result;
       } catch (reason) {
         const failure = toIpcError(reason);
+        if (failure.kind === "cancelled") {
+          pushLog("info", "Réponse de l'agent annulée.");
+          return null;
+        }
         setError(failure.message);
         setErrorAction(failure.action);
         pushLog("error", `${failure.message} (${failure.detail})`);
         return null;
       } finally {
+        setActiveTurnId(null);
         setBusy(false);
       }
     },
@@ -612,6 +628,13 @@ export function App() {
     },
     [activeProject, runAgentTurn],
   );
+
+  const handleCancelTurn = useCallback(() => {
+    if (!activeProject || !activeTurnId) return;
+    void cancelAgentTurn({ projectId: activeProject.id, turnId: activeTurnId }).catch((reason) =>
+      pushLog("error", `Annulation impossible : ${humanize(reason)}`),
+    );
+  }, [activeProject, activeTurnId, pushLog]);
 
   const handleSandboxContinue = useCallback(
     async (message: string) => {
@@ -919,6 +942,8 @@ export function App() {
           busy={busy}
           error={error}
           errorAction={errorAction}
+          turnId={activeTurnId}
+          onCancel={handleCancelTurn}
           onSend={handleSend}
           onResume={handleResume}
           onOpenSettings={() => navigate("settings")}

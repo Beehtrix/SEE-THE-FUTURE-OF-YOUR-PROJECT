@@ -1,4 +1,7 @@
 import type {
+  AgentCancelParams,
+  AgentCancelResult,
+  AgentDelta,
   AgentPermissionDeleteParams,
   AgentPermissionDeleteResult,
   AgentPermissionListResult,
@@ -770,8 +773,62 @@ export function resetAgent(params: AgentProjectParams): Promise<AgentSessionResu
   return agentCall("agent.reset", params);
 }
 
-export function agentTurn(params: AgentTurnParams): Promise<AgentTurnResult> {
+const agentHandlers = new Map<string, Set<(delta: AgentDelta) => void>>();
+/** Fragments arrivés avant l'abonnement de l'écran (course au démarrage du tour). */
+const agentBacklog = new Map<string, AgentDelta[]>();
+const AGENT_BACKLOG_LIMIT = 512;
+let agentListener: Promise<UnlistenFn> | null = null;
+
+function dispatchAgentDelta(delta: AgentDelta): void {
+  const handlers = agentHandlers.get(delta.turnId);
+  if (handlers && handlers.size > 0) {
+    for (const handler of [...handlers]) handler(delta);
+    return;
+  }
+  const buffered = agentBacklog.get(delta.turnId) ?? [];
+  if (buffered.length < AGENT_BACKLOG_LIMIT) buffered.push(delta);
+  agentBacklog.set(delta.turnId, buffered);
+  if (agentBacklog.size > 4) {
+    const oldest = agentBacklog.keys().next().value;
+    if (oldest !== undefined) agentBacklog.delete(oldest);
+  }
+}
+
+function ensureAgentListener(): Promise<unknown> {
+  if (!ipcAvailable) return Promise.resolve();
+  if (agentListener === null) {
+    agentListener = listen<AgentDelta>("agent:event", (event) =>
+      dispatchAgentDelta(event.payload),
+    ).catch((error: unknown) => {
+      agentListener = null;
+      throw error;
+    });
+  }
+  return agentListener;
+}
+
+/** Progression d'un tour d'agent (texte partiel, outils). Aperçu seulement. */
+export function onAgentDelta(turnId: string, handler: (delta: AgentDelta) => void): () => void {
+  const handlers = agentHandlers.get(turnId) ?? new Set<(delta: AgentDelta) => void>();
+  handlers.add(handler);
+  agentHandlers.set(turnId, handlers);
+  const buffered = agentBacklog.get(turnId);
+  agentBacklog.delete(turnId);
+  if (buffered) for (const delta of buffered) handler(delta);
+  return () => {
+    handlers.delete(handler);
+    if (handlers.size === 0) agentHandlers.delete(turnId);
+  };
+}
+
+export async function agentTurn(params: AgentTurnParams): Promise<AgentTurnResult> {
+  // L'écoute doit être en place avant que le sidecar n'émette le premier fragment.
+  await ensureAgentListener().catch(() => undefined);
   return invoke("agent_turn", { params });
+}
+
+export function cancelAgentTurn(params: AgentCancelParams): Promise<AgentCancelResult> {
+  return agentCall("agent.cancel", params);
 }
 
 export function listAgentPermissions(

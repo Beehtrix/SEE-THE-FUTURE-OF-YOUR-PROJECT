@@ -25,11 +25,13 @@ const SIMULATION_START_TIMEOUT: Duration = Duration::from_secs(10);
 const SIMULATION_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_TIMEOUT: Duration = Duration::from_secs(300);
+const AGENT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 const SIMULATION_TIMEOUT: Duration = Duration::from_secs(600);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 const STATUS_EVENT: &str = "sidecar:status";
 const SIMULATION_EVENT: &str = "simulation:event";
+const AGENT_EVENT: &str = "agent:event";
 const LEGACY_PROGRESS_EVENT: &str = "simulation:progress";
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +169,13 @@ impl Dispatcher {
         let Some(app) = app else {
             return;
         };
+        if method.starts_with("agent.") {
+            let _ = app.emit(
+                AGENT_EVENT,
+                message.get("params").cloned().unwrap_or(Value::Null),
+            );
+            return;
+        }
         let _ = app.emit(SIMULATION_EVENT, message.clone());
         if method == "simulate.progress" {
             let payload = message.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -576,6 +585,8 @@ fn timeout_for(method: &str) -> Duration {
         SIMULATION_START_TIMEOUT
     } else if method == "simulation.cancel" {
         SIMULATION_CANCEL_TIMEOUT
+    } else if method == "agent.cancel" {
+        AGENT_CANCEL_TIMEOUT
     } else if method.starts_with("provider.") {
         PROVIDER_TIMEOUT
     } else if method.starts_with("agent.") {
@@ -724,7 +735,7 @@ mod tests {
             .expect("le sidecar doit répondre au health");
 
         assert_eq!(result["status"], json!("ok"));
-        assert_eq!(result["protocolVersion"], json!("1.16.0"));
+        assert_eq!(result["protocolVersion"], json!("1.17.0"));
         manager.shutdown();
     }
 
@@ -906,6 +917,7 @@ mod tests {
         assert_eq!(timeout_for("simulation.cancel"), SIMULATION_CANCEL_TIMEOUT);
         assert_eq!(timeout_for("provider.chat"), PROVIDER_TIMEOUT);
         assert_eq!(timeout_for("agent.turn"), AGENT_TIMEOUT);
+        assert_eq!(timeout_for("agent.cancel"), AGENT_CANCEL_TIMEOUT);
         assert_eq!(timeout_for("project.simulate"), SIMULATION_TIMEOUT);
     }
 }

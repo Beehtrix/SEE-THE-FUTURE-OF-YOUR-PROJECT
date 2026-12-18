@@ -803,8 +803,13 @@ def agent_reset(params: dict[str, Any], _context: RequestContext) -> dict[str, A
 
 
 @_agent_handler
-def agent_turn(params: dict[str, Any], _context: RequestContext) -> dict[str, Any]:
-    return agent_service.turn(get_store(), params)
+def agent_turn(params: dict[str, Any], context: RequestContext) -> dict[str, Any]:
+    return agent_service.turn(get_store(), params, context.notify)
+
+
+@_agent_handler
+def agent_cancel(params: dict[str, Any], _context: RequestContext) -> dict[str, Any]:
+    return agent_service.cancel(params)
 
 
 @_agent_handler
@@ -942,6 +947,7 @@ def default_handlers() -> dict[str, Handler]:
         "agent.start": agent_start,
         "agent.reset": agent_reset,
         "agent.turn": agent_turn,
+        "agent.cancel": agent_cancel,
         "agent.permission.list": agent_permission_list,
         "agent.permission.set": agent_permission_set,
         "agent.permission.delete": agent_permission_delete,

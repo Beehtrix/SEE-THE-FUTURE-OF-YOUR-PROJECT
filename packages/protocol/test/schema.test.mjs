@@ -66,3 +66,9 @@ test("generated files are up to date", () => {
   });
   assert.match(output, /up to date/i);
 });
+
+test("agent.delta est une notification et agent.cancel une méthode", () => {
+  assert.ok(schema.$defs.NotificationName.enum.includes("agent.delta"));
+  assert.ok(!schema.$defs.MethodName.enum.includes("agent.delta"));
+  assert.ok(schema.$defs.MethodName.enum.includes("agent.cancel"));
+});
