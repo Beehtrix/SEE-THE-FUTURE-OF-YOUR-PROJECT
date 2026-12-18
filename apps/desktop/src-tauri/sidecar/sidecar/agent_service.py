@@ -450,12 +450,35 @@ def _chat_messages(
     return [system, *trim_messages(normalize_thread(thread), max_tokens=DEFAULT_CONTEXT_TOKENS)]
 
 
+class _TurnAdapter:
+    """Un client fournisseur par tour : connexion et TLS réutilisés entre itérations."""
+
+    def __init__(self, profile: dict[str, Any], api_key: str | None) -> None:
+        self._profile = profile
+        self._api_key = api_key
+        self._adapter: Any = None
+
+    def get(self) -> Any:
+        if self._adapter is None:
+            self._adapter = create_adapter(
+                str(self._profile["provider"]),
+                base_url=self._profile.get("baseUrl"),
+                api_key=self._api_key,
+            )
+        return self._adapter
+
+    async def aclose(self) -> None:
+        if self._adapter is not None:
+            adapter, self._adapter = self._adapter, None
+            await adapter.aclose()
+
+
 async def _chat_once(
     store: ProjectStore,
     project_id: str,
     profile: dict[str, Any],
     model: str,
-    api_key: str | None,
+    adapters: _TurnAdapter,
     messages: list[ChatMessage],
     tools: list[Any],
     emit: Emit = _silent,
@@ -474,11 +497,7 @@ async def _chat_once(
     provider_service.assert_budget(
         store, project_id, provider=provider, request=request
     )
-    adapter = create_adapter(
-        provider,
-        base_url=profile.get("baseUrl"),
-        api_key=api_key,
-    )
+    adapter = adapters.get()
     text_parts: list[str] = []
     tool_calls: list[Any] = []
     usage = None
@@ -498,7 +517,6 @@ async def _chat_once(
                 finish_reason = event.finish_reason
     finally:
         deltas.flush()
-        await adapter.aclose()
     text = "".join(text_parts)
     capabilities = capabilities_for(provider, model)
     if usage is None:
@@ -680,13 +698,15 @@ async def _run_turn(
         benchmark_indicators=benchmark_indicators,
     )
 
+    adapters = _TurnAdapter(profile, api_key)
+
     async def chat(current: list[ChatMessage], tools: list[Any]) -> Any:
         return await _chat_once(
             store,
             project_id,
             profile,
             assignment.model,
-            api_key,
+            adapters,
             current,
             tools,
             emit,
@@ -698,15 +718,18 @@ async def _run_turn(
         trace=trace,
         max_iterations=_max_iterations(params),
     )
-    result = await loop.run(
-        messages,
-        role=role,
-        state=state_name,
-        chat=chat,
-        context=context,
-        decisions=decisions,
-        approvals=approvals,
-    )
+    try:
+        result = await loop.run(
+            messages,
+            role=role,
+            state=state_name,
+            chat=chat,
+            context=context,
+            decisions=decisions,
+            approvals=approvals,
+        )
+    finally:
+        await adapters.aclose()
     stored_thread = [
         message.model_dump(by_alias=True, exclude_none=True)
         for message in result.messages

@@ -131,13 +131,62 @@ describe("InterviewScreen", () => {
     emit({ kind: "text", text: "clients par jour ?" });
     expect(screen.getByText("Combien de clients par jour ?")).toBeInTheDocument();
 
-    emit({ kind: "tool_start", tool: "save_brief" });
-    expect(screen.getByText("Outil en cours : save_brief…")).toBeInTheDocument();
-    emit({ kind: "tool_end", tool: "save_brief", ok: true });
-    expect(screen.queryByText(/Outil en cours/)).not.toBeInTheDocument();
+    emit({ kind: "tool_start", tool: "update_brief" });
+    expect(screen.getByText("Mise à jour du brief…")).toBeInTheDocument();
+    emit({ kind: "tool_end", tool: "update_brief", ok: true });
+    expect(screen.queryByText("Mise à jour du brief…")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Annuler" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Annulation…" })).toBeDisabled();
+  });
+
+  it("envoie avec Entrée et garde Maj+Entrée pour aller à la ligne", async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[]}
+        roles={["interviewer"]}
+        busy={false}
+        error=""
+        onSend={onSend}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const composer = screen.getByRole("textbox", { name: /Votre message/ });
+    await user.type(composer, "Une boulangerie{Shift>}{Enter}{/Shift}de quartier");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(composer).toHaveValue("Une boulangerie\nde quartier");
+    await user.type(composer, "{Enter}");
+    expect(onSend).toHaveBeenCalledWith("Une boulangerie\nde quartier");
+  });
+
+  it("présente les permissions sans identifiant technique", () => {
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[
+          {
+            tool: "run_simulation",
+            callId: "call_8f2c91",
+            decision: "ask",
+            reason: "La simulation utilise vos hypothèses.",
+          },
+        ]}
+        roles={["interviewer"]}
+        busy={false}
+        error=""
+        onSend={vi.fn()}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Permission requise : Simulation")).toBeInTheDocument();
+    expect(screen.queryByText(/call_8f2c91/)).not.toBeInTheDocument();
   });
 });

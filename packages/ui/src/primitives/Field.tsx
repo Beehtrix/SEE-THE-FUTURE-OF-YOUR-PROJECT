@@ -1,6 +1,7 @@
 import {
   useId,
   type InputHTMLAttributes,
+  type KeyboardEvent,
   type ReactNode,
   type SelectHTMLAttributes,
 } from "react";
@@ -70,6 +71,7 @@ export function TextareaField({
   rows = 4,
   placeholder,
   className,
+  onKeyDown,
 }: {
   label: string;
   hint?: string;
@@ -78,6 +80,7 @@ export function TextareaField({
   rows?: number;
   placeholder?: string;
   className?: string;
+  onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
   const id = useId();
   return (
@@ -89,6 +92,7 @@ export function TextareaField({
         rows={rows}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
+        onKeyDown={onKeyDown}
       />
       {hint ? <span className="ui-field__hint">{hint}</span> : null}
     </label>

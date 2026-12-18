@@ -207,6 +207,8 @@ export function App() {
   const [reportBusy, setReportBusy] = useState(false);
   const cockpitDirty = useRef(false);
   const [busy, setBusy] = useState(false);
+  // Un tour d'agent ne bloque que ce qu'il peut modifier : le cockpit reste utilisable.
+  const [agentBusy, setAgentBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorAction, setErrorAction] = useState<ErrorAction>(null);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
@@ -568,7 +570,7 @@ export function App() {
     async (params: AgentTurnParams) => {
       if (!activeProject) return null;
       const turnId = params.turnId ?? newTurnId();
-      setBusy(true);
+      setAgentBusy(true);
       setError("");
       setActiveTurnId(turnId);
       try {
@@ -614,7 +616,7 @@ export function App() {
         return null;
       } finally {
         setActiveTurnId(null);
-        setBusy(false);
+        setAgentBusy(false);
       }
     },
     [activeProject, pushLog, refreshWorkspace],
@@ -924,7 +926,7 @@ export function App() {
           projects={projects}
           activeProject={activeProject}
           templates={templates}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onCreate={handleCreateProject}
           onCreateFromTemplate={handleCreateFromTemplate}
@@ -939,7 +941,7 @@ export function App() {
           session={session}
           pending={pending}
           roles={roles}
-          busy={busy}
+          busy={agentBusy}
           error={error}
           errorAction={errorAction}
           turnId={activeTurnId}
@@ -954,7 +956,7 @@ export function App() {
         <BriefScreen
           project={activeProject}
           brief={data?.brief ?? null}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onSave={handleSaveBrief}
           onNext={() => navigate("hypotheses")}
@@ -966,7 +968,7 @@ export function App() {
           project={activeProject}
           brief={data?.brief ?? null}
           scenario={data?.scenario ?? null}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onSave={handleSaveScenario}
           onNext={() => navigate("simulation")}
@@ -1068,7 +1070,7 @@ export function App() {
           >
             {theme === "dark" ? "Thème clair" : "Thème sombre"}
           </Button>
-          <Button variant="ghost" size="small" onClick={handleReload} disabled={busy}>
+          <Button variant="ghost" size="small" onClick={handleReload} disabled={busy || agentBusy}>
             Recharger l'application
           </Button>
         </div>

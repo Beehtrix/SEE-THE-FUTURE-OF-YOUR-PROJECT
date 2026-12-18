@@ -43,6 +43,14 @@ et le versionnage sémantique.
 
 ### Corrigé
 
+- Pendant un tour d'agent, seuls l'entretien, le brief, les hypothèses et la
+  liste des projets sont verrouillés : le cockpit de simulation reste
+  utilisable.
+- Un seul client HTTP par tour d'agent au lieu d'un par itération, et les
+  simulations lancées par l'agent utilisent la qualité `final` du moteur
+  (5 000 runs) au lieu de 10 000.
+- Entretien : envoi avec Entrée (Maj+Entrée pour aller à la ligne), noms
+  d'outils lisibles, plus d'identifiant technique dans les permissions.
 - L'interface ne se fige plus pendant un appel IA, le sidecar continue de
   servir les autres requêtes, et un message non envoyé n'est plus perdu.
 - Une exception d'affichage n'aboutit plus à un écran blanc : un message

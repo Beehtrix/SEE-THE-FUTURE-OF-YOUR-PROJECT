@@ -14,7 +14,7 @@ import {
   InlineAlert,
   TextareaField,
 } from "@see/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { clearDraftIfUnchanged, mergeUnsent, readDraft, writeDraft } from "../lib/drafts";
 import { onAgentDelta } from "../lib/ipc";
 
@@ -55,6 +55,21 @@ const ROLE_LABELS: Record<RoleName, string> = {
   delegate: "Délégué",
   coder: "Codeur",
 };
+
+const TOOL_LABELS: Record<string, string> = {
+  update_brief: "Mise à jour du brief",
+  set_hypotheses: "Enregistrement des hypothèses",
+  run_simulation: "Simulation",
+  compare_scenarios: "Comparaison de scénarios",
+  get_benchmark: "Recherche de valeurs de référence",
+  export_report: "Export du dossier",
+  run_custom_script: "Script personnalisé",
+  web_search: "Recherche web",
+};
+
+function toolLabel(tool: string): string {
+  return TOOL_LABELS[tool] ?? tool;
+}
 
 interface StreamState {
   text: string;
@@ -106,12 +121,16 @@ export function InterviewScreen({
   const [cancelling, setCancelling] = useState(false);
   const projectId = project.id;
   const bottomRef = useRef<HTMLDivElement>(null);
+  // La clé reprend la position dans l'historique complet, qui ne fait que s'allonger :
+  // elle reste stable quand des messages d'outil sont masqués.
   const messages = useMemo(
     () =>
-      (session?.thread ?? []).filter(
-        (message) =>
-          (message.role === "user" || message.role === "assistant") && message.content.trim(),
-      ),
+      (session?.thread ?? [])
+        .map((message, position) => ({ message, key: `${position}-${message.role}` }))
+        .filter(
+          ({ message }) =>
+            (message.role === "user" || message.role === "assistant") && message.content.trim(),
+        ),
     [session],
   );
 
@@ -133,6 +152,12 @@ export function InterviewScreen({
     onCancel();
   };
 
+  const sendOnEnter = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    void send();
+  };
+
   const setDraft = (text: string) => {
     setDraftState(text);
     setRestored(false);
@@ -145,7 +170,7 @@ export function InterviewScreen({
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || busy) return;
+    if (!text || busy || pending.length > 0) return;
     // Le texte reste en stockage tant que l'agent n'a pas répondu : un échec
     // ou un changement d'écran pendant l'attente ne le fait pas disparaître.
     writeDraft(projectId, text);
@@ -239,9 +264,9 @@ export function InterviewScreen({
               }
             />
           ) : null}
-          {messages.map((message, index) => (
+          {messages.map(({ message, key }) => (
             <div
-              key={`${message.role}-${index}`}
+              key={key}
               className={message.role === "user" ? "chat-message chat-message--user" : "chat-message"}
             >
               <span className="chat-message__role">
@@ -268,7 +293,7 @@ export function InterviewScreen({
               </span>
               <p>{stream.text || "Il réfléchit…"}</p>
               {stream.tool ? (
-                <span className="ui-muted">Outil en cours : {stream.tool}…</span>
+                <span className="ui-muted">{toolLabel(stream.tool)}…</span>
               ) : null}
               {turnId && onCancel ? (
                 <div className="ui-actions">
@@ -287,9 +312,8 @@ export function InterviewScreen({
             {pending.map((permission) => (
               <div className="permission-card" key={permission.callId}>
                 <div>
-                  <strong>Permission requise : {permission.tool}</strong>
+                  <strong>Permission requise : {toolLabel(permission.tool)}</strong>
                   <p>{permission.reason}</p>
-                  <span className="ui-muted">Appel {permission.callId}</span>
                 </div>
                 <div className="ui-actions">
                   <Button
@@ -332,12 +356,13 @@ export function InterviewScreen({
             label="Votre message"
             value={draft}
             onChange={setDraft}
+            onKeyDown={sendOnEnter}
             rows={3}
             placeholder="Décrivez votre idée, vos clients, vos contraintes…"
             hint={
               restored
                 ? "Votre message est conservé ici : modifiez-le ou renvoyez-le."
-                : "L'agent répond et met à jour le brief après validation des outils."
+                : "Entrée pour envoyer, Maj+Entrée pour aller à la ligne."
             }
           />
           <Button onClick={send} disabled={busy || !draft.trim() || pending.length > 0}>
