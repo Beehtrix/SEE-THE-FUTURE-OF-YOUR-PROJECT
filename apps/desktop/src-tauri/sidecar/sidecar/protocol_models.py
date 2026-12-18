@@ -1,6 +1,6 @@
 # AUTO-GENERATED FILE — DO NOT EDIT BY HAND.
 # Source: packages/protocol/schema/messages.schema.json
-# Protocol version: 1.16.0
+# Protocol version: 1.17.0
 # Regenerate with: npm run protocol:generate
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-PROTOCOL_VERSION = "1.16.0"
+PROTOCOL_VERSION = "1.17.0"
 
 RequestId = int | str
 
@@ -108,6 +108,7 @@ MethodName = Literal[
     "agent.start",
     "agent.reset",
     "agent.turn",
+    "agent.cancel",
     "agent.permission.list",
     "agent.permission.set",
     "agent.permission.delete",
@@ -128,6 +129,7 @@ NotificationName = Literal[
     "simulation.done",
     "simulation.cancelled",
     "simulation.error",
+    "agent.delta",
 ]
 
 
@@ -1563,6 +1565,38 @@ AgentTurnStatus = Literal[
 ]
 
 
+AgentDeltaKind = Literal[
+    "text",
+    "iteration",
+    "tool_start",
+    "tool_end",
+]
+
+
+class AgentDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    projectId: str
+    turnId: str
+    kind: AgentDeltaKind
+    text: str | None = None
+    tool: str | None = None
+    ok: bool | None = None
+
+
+class AgentCancelParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    projectId: str
+    turnId: str | None = None
+
+
+class AgentCancelResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cancelled: bool
+
+
 class AgentSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1634,6 +1668,7 @@ class AgentTurnParams(BaseModel):
     approvals: list[str] | None = None
     maxIterations: int | None = None
     exportPath: str | None = None
+    turnId: str | None = None
 
 
 class AgentTurnResult(BaseModel):

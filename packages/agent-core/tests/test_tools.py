@@ -225,3 +225,13 @@ def test_custom_script_never_executes() -> None:
     assert outcome.requires_review is True
     spec = default_registry().get("run_custom_script")
     assert spec.always_ask is True
+
+
+def test_agent_simulations_use_the_engine_final_quality() -> None:
+    from engine import QUALITY_PROFILES
+
+    from agent_core.tools.simulation import CompareScenariosInput, RunSimulationInput
+
+    final_runs = QUALITY_PROFILES["final"].runs
+    assert RunSimulationInput().runs == final_runs
+    assert CompareScenariosInput.model_fields["runs"].default == final_runs

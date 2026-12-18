@@ -1,4 +1,7 @@
 import type {
+  AgentCancelParams,
+  AgentCancelResult,
+  AgentDelta,
   AgentPermissionDeleteParams,
   AgentPermissionDeleteResult,
   AgentPermissionListResult,
@@ -109,10 +112,46 @@ import type {
   SurfacePartial,
   TemplateListResult,
 } from "@see/protocol";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { toIpcError } from "./errors";
 
 export const ipcAvailable = isTauri();
+
+/**
+ * Toute commande rejette avec une `IpcError` : `message` est lisible,
+ * `code`, `kind` et `detail` gardent l'erreur d'origine.
+ */
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return tauriInvoke<T>(command, args).catch((reason: unknown) => {
+    throw toIpcError(reason);
+  });
+}
+
+export interface SidecarStatusEvent {
+  running: boolean;
+  error: string | null;
+}
+
+/** Démarrages et arrêts du sidecar signalés par le shell. */
+export function onSidecarStatus(
+  handler: (status: SidecarStatusEvent) => void,
+): Promise<UnlistenFn> {
+  if (!ipcAvailable) return Promise.resolve(() => undefined);
+  return listen<SidecarStatusEvent>("sidecar:status", (event) => handler(event.payload));
+}
+
+/** Écrit dans le journal technique local ; le texte doit être déjà nettoyé. */
+export function uiLog(level: "info" | "warn" | "error", message: string): Promise<void> {
+  if (!ipcAvailable) return Promise.resolve();
+  return invoke<void>("ui_log", { level, message }).catch(() => undefined);
+}
+
+/** Dernières lignes du journal technique, pour l'export de diagnostic. */
+export function appLogTail(lines = 100): Promise<string[]> {
+  if (!ipcAvailable) return Promise.resolve([]);
+  return invoke<string[]>("app_log_tail", { lines });
+}
 
 export function getSidecarStatus(): Promise<SidecarStatus> {
   return invoke<SidecarStatus>("sidecar_status");
@@ -734,8 +773,62 @@ export function resetAgent(params: AgentProjectParams): Promise<AgentSessionResu
   return agentCall("agent.reset", params);
 }
 
-export function agentTurn(params: AgentTurnParams): Promise<AgentTurnResult> {
+const agentHandlers = new Map<string, Set<(delta: AgentDelta) => void>>();
+/** Fragments arrivés avant l'abonnement de l'écran (course au démarrage du tour). */
+const agentBacklog = new Map<string, AgentDelta[]>();
+const AGENT_BACKLOG_LIMIT = 512;
+let agentListener: Promise<UnlistenFn> | null = null;
+
+function dispatchAgentDelta(delta: AgentDelta): void {
+  const handlers = agentHandlers.get(delta.turnId);
+  if (handlers && handlers.size > 0) {
+    for (const handler of [...handlers]) handler(delta);
+    return;
+  }
+  const buffered = agentBacklog.get(delta.turnId) ?? [];
+  if (buffered.length < AGENT_BACKLOG_LIMIT) buffered.push(delta);
+  agentBacklog.set(delta.turnId, buffered);
+  if (agentBacklog.size > 4) {
+    const oldest = agentBacklog.keys().next().value;
+    if (oldest !== undefined) agentBacklog.delete(oldest);
+  }
+}
+
+function ensureAgentListener(): Promise<unknown> {
+  if (!ipcAvailable) return Promise.resolve();
+  if (agentListener === null) {
+    agentListener = listen<AgentDelta>("agent:event", (event) =>
+      dispatchAgentDelta(event.payload),
+    ).catch((error: unknown) => {
+      agentListener = null;
+      throw error;
+    });
+  }
+  return agentListener;
+}
+
+/** Progression d'un tour d'agent (texte partiel, outils). Aperçu seulement. */
+export function onAgentDelta(turnId: string, handler: (delta: AgentDelta) => void): () => void {
+  const handlers = agentHandlers.get(turnId) ?? new Set<(delta: AgentDelta) => void>();
+  handlers.add(handler);
+  agentHandlers.set(turnId, handlers);
+  const buffered = agentBacklog.get(turnId);
+  agentBacklog.delete(turnId);
+  if (buffered) for (const delta of buffered) handler(delta);
+  return () => {
+    handlers.delete(handler);
+    if (handlers.size === 0) agentHandlers.delete(turnId);
+  };
+}
+
+export async function agentTurn(params: AgentTurnParams): Promise<AgentTurnResult> {
+  // L'écoute doit être en place avant que le sidecar n'émette le premier fragment.
+  await ensureAgentListener().catch(() => undefined);
   return invoke("agent_turn", { params });
+}
+
+export function cancelAgentTurn(params: AgentCancelParams): Promise<AgentCancelResult> {
+  return agentCall("agent.cancel", params);
 }
 
 export function listAgentPermissions(

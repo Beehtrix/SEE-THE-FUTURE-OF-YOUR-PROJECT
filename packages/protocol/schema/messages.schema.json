@@ -3,7 +3,7 @@
   "$id": "https://seethefuture.local/protocol/messages.schema.json",
   "title": "See The Future IPC protocol",
   "description": "Source unique des messages JSON-RPC 2.0 échangés entre le shell Tauri et le sidecar Python.",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "$defs": {
     "RequestId": {
       "description": "Identifiant de requête JSON-RPC (entier ou chaîne).",
@@ -114,6 +114,7 @@
         "agent.start",
         "agent.reset",
         "agent.turn",
+        "agent.cancel",
         "agent.permission.list",
         "agent.permission.set",
         "agent.permission.delete",
@@ -134,7 +135,8 @@
         "simulation.surface.partial",
         "simulation.done",
         "simulation.cancelled",
-        "simulation.error"
+        "simulation.error",
+        "agent.delta"
       ]
     },
     "PingParams": {
@@ -2308,6 +2310,41 @@
         "max_iterations"
       ]
     },
+    "AgentDeltaKind": {
+      "description": "text : fragment de réponse ; iteration : nouvel appel au modèle ; tool_start / tool_end : exécution d'un outil.",
+      "enum": ["text", "iteration", "tool_start", "tool_end"]
+    },
+    "AgentDelta": {
+      "description": "Notification agent.delta : progression d'un tour d'agent. Aperçu seulement : le résultat de agent.turn reste la référence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "turnId", "kind"],
+      "properties": {
+        "projectId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "kind": { "$ref": "#/$defs/AgentDeltaKind" },
+        "text": { "type": "string" },
+        "tool": { "type": "string" },
+        "ok": { "type": "boolean" }
+      }
+    },
+    "AgentCancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId"],
+      "properties": {
+        "projectId": { "type": "string" },
+        "turnId": { "type": "string" }
+      }
+    },
+    "AgentCancelResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cancelled"],
+      "properties": {
+        "cancelled": { "type": "boolean" }
+      }
+    },
     "AgentSession": {
       "type": "object",
       "additionalProperties": false,
@@ -2400,7 +2437,8 @@
           "items": { "type": "string" }
         },
         "maxIterations": { "type": "integer", "minimum": 1, "maximum": 20 },
-        "exportPath": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+        "exportPath": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "turnId": { "type": "string", "minLength": 1, "maxLength": 64 }
       }
     },
     "AgentTurnResult": {

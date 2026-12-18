@@ -1,4 +1,5 @@
 import type {
+  AgentDelta,
   AgentPendingPermission,
   AgentSession,
   Project,
@@ -13,7 +14,9 @@ import {
   InlineAlert,
   TextareaField,
 } from "@see/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { clearDraftIfUnchanged, mergeUnsent, readDraft, writeDraft } from "../lib/drafts";
+import { onAgentDelta } from "../lib/ipc";
 
 interface Props {
   project: Project;
@@ -22,7 +25,13 @@ interface Props {
   roles: RoleName[];
   busy: boolean;
   error: string;
-  onSend: (message: string) => Promise<void>;
+  /** Action proposée avec l'erreur : ouvrir les réglages pour une clé ou un budget. */
+  errorAction?: "retry" | "settings" | null;
+  /** Résout `true` si l'agent a répondu ; `false` si l'envoi a échoué. */
+  onSend: (message: string) => Promise<boolean>;
+  /** Identifiant du tour en cours, pour afficher sa réponse au fil de l'eau. */
+  turnId?: string | null;
+  onCancel?: () => void;
   onResume: (approval: { tool: string; callId: string; decision: "allow" | "deny" | "always" }) => Promise<void>;
   onOpenSettings: () => void;
 }
@@ -61,21 +70,44 @@ const THINKING_LABELS: Record<string, string> = {
   done: "L'agent termine le parcours…",
 };
 
-const THINKING_FALLBACK = "L'agent réfléchit et valide les outils…";
+const THINKING_FALLBACK = "Il réfléchit…";
 
-/**
- * Clés stables des messages : le rôle et le texte, plus un compteur pour les
- * doublons. Une clé basée sur l'index change de sens dès qu'un message est
- * inséré ou retiré, et React réutilise alors le mauvais noeud (#10).
- */
-export function messageKeys(messages: { role: string; content: string }[]): string[] {
-  const seen = new Map<string, number>();
-  return messages.map((message) => {
-    const base = `${message.role}:${message.content}`;
-    const count = seen.get(base) ?? 0;
-    seen.set(base, count + 1);
-    return count === 0 ? base : `${base}#${count}`;
-  });
+const TOOL_LABELS: Record<string, string> = {
+  update_brief: "Mise à jour du brief",
+  set_hypotheses: "Enregistrement des hypothèses",
+  run_simulation: "Simulation",
+  compare_scenarios: "Comparaison de scénarios",
+  get_benchmark: "Recherche de valeurs de référence",
+  export_report: "Export du dossier",
+  run_custom_script: "Script personnalisé",
+  web_search: "Recherche web",
+};
+
+function toolLabel(tool: string): string {
+  return TOOL_LABELS[tool] ?? tool;
+}
+
+interface StreamState {
+  text: string;
+  tool: string | null;
+}
+
+const EMPTY_STREAM: StreamState = { text: "", tool: null };
+
+/** Aperçu seulement : la réponse définitive vient du résultat du tour. */
+function applyDelta(current: StreamState, delta: AgentDelta): StreamState {
+  switch (delta.kind) {
+    case "iteration":
+      return current.text ? { ...current, text: `${current.text}\n\n` } : current;
+    case "text":
+      return { ...current, text: current.text + (delta.text ?? "") };
+    case "tool_start":
+      return { ...current, tool: delta.tool ?? null };
+    case "tool_end":
+      return { ...current, tool: null };
+    default:
+      return current;
+  }
 }
 
 const SUGGESTIONS = [
@@ -91,37 +123,91 @@ export function InterviewScreen({
   roles,
   busy,
   error,
+  errorAction = null,
+  turnId = null,
+  onCancel,
   onSend,
   onResume,
   onOpenSettings,
 }: Props) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftState] = useState(() => readDraft(project.id));
   const [queued, setQueued] = useState<string | null>(null);
+  const [restored, setRestored] = useState(false);
+  const [stream, setStream] = useState<StreamState>(EMPTY_STREAM);
+  const [cancelling, setCancelling] = useState(false);
+  const projectId = project.id;
   const bottomRef = useRef<HTMLDivElement>(null);
+  // La clé reprend la position dans l'historique complet, qui ne fait que s'allonger :
+  // elle reste stable quand des messages d'outil sont masqués.
   const messages = useMemo(
     () =>
-      (session?.thread ?? []).filter(
-        (message) =>
-          (message.role === "user" || message.role === "assistant") && message.content.trim(),
-      ),
+      (session?.thread ?? [])
+        .map((message, position) => ({ message, key: `${position}-${message.role}` }))
+        .filter(
+          ({ message }) =>
+            (message.role === "user" || message.role === "assistant") && message.content.trim(),
+        ),
     [session],
   );
 
-  const keys = useMemo(() => messageKeys(messages), [messages]);
+  useEffect(() => {
+    setDraftState(readDraft(projectId));
+    setRestored(false);
+  }, [projectId]);
+
+  useEffect(() => {
+    setStream(EMPTY_STREAM);
+    setCancelling(false);
+    if (!turnId) return undefined;
+    return onAgentDelta(turnId, (delta) => setStream((current) => applyDelta(current, delta)));
+  }, [turnId]);
+
+  const cancel = () => {
+    if (!onCancel || cancelling) return;
+    setCancelling(true);
+    onCancel();
+  };
+
+  const sendOnEnter = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    void send();
+  };
+
+  const setDraft = (text: string) => {
+    setDraftState(text);
+    setRestored(false);
+    writeDraft(projectId, text);
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, queued, pending.length]);
+  }, [messages.length, queued, pending.length, stream.text.length]);
 
   const send = async () => {
     const text = draft.trim();
-    if (!text || busy) return;
-    setDraft("");
+    if (!text || busy || pending.length > 0) return;
+    // Le texte reste en stockage tant que l'agent n'a pas répondu : un échec
+    // ou un changement d'écran pendant l'attente ne le fait pas disparaître.
+    writeDraft(projectId, text);
+    setDraftState("");
+    setRestored(false);
     setQueued(text);
+    let delivered = false;
     try {
-      await onSend(text);
+      delivered = await onSend(text);
     } finally {
       setQueued(null);
+      if (delivered) {
+        clearDraftIfUnchanged(projectId, text);
+      } else {
+        setDraftState((current) => {
+          const merged = mergeUnsent(text, current);
+          writeDraft(projectId, merged);
+          return merged;
+        });
+        setRestored(true);
+      }
     }
   };
 
@@ -152,7 +238,19 @@ export function InterviewScreen({
         </InlineAlert>
       ) : null}
 
-      {error ? <InlineAlert tone="danger" title="Action impossible">{error}</InlineAlert> : null}
+      {error ? (
+        <InlineAlert tone="danger" title="Action impossible">
+          {error}
+          {errorAction === "settings" ? (
+            <>
+              {" "}
+              <Button variant="ghost" size="small" onClick={onOpenSettings}>
+                Ouvrir les réglages
+              </Button>
+            </>
+          ) : null}
+        </InlineAlert>
+      ) : null}
 
       <Card className="chat-card">
         <CardHeader
@@ -182,9 +280,9 @@ export function InterviewScreen({
               }
             />
           ) : null}
-          {messages.map((message, index) => (
+          {messages.map(({ message, key }) => (
             <div
-              key={keys[index]}
+              key={key}
               className={message.role === "user" ? "chat-message chat-message--user" : "chat-message"}
             >
               <span className="chat-message__role">
@@ -200,9 +298,26 @@ export function InterviewScreen({
             </div>
           ) : null}
           {busy ? (
-            <div className="chat-message chat-message--thinking">
-              <span className="chat-message__role">Agent</span>
-              <p>{THINKING_LABELS[session?.state ?? ""] ?? THINKING_FALLBACK}</p>
+            <div
+              className={
+                stream.text ? "chat-message" : "chat-message chat-message--thinking"
+              }
+              aria-busy="true"
+            >
+              <span className="chat-message__role">
+                {ROLE_LABELS[session?.role ?? "interviewer"]}
+              </span>
+              <p>{stream.text || THINKING_LABELS[session?.state ?? ""] || THINKING_FALLBACK}</p>
+              {stream.tool ? (
+                <span className="ui-muted">{toolLabel(stream.tool)}…</span>
+              ) : null}
+              {turnId && onCancel ? (
+                <div className="ui-actions">
+                  <Button variant="ghost" size="small" onClick={cancel} disabled={cancelling}>
+                    {cancelling ? "Annulation…" : "Annuler"}
+                  </Button>
+                </div>
+              ) : null}
             </div>
           ) : null}
           <div ref={bottomRef} />
@@ -213,7 +328,7 @@ export function InterviewScreen({
             {pending.map((permission, index) => (
               <div className="permission-card" key={permission.callId}>
                 <div>
-                  <strong>Permission requise : {permission.tool}</strong>
+                  <strong>Permission requise : {toolLabel(permission.tool)}</strong>
                   <p>{permission.reason}</p>
                   <span className="ui-muted">
                     Demande {index + 1} sur {pending.length}
@@ -260,14 +375,14 @@ export function InterviewScreen({
             label="Votre message"
             value={draft}
             onChange={setDraft}
+            onKeyDown={sendOnEnter}
             rows={3}
             placeholder="Décrivez votre idée, vos clients, vos contraintes…"
-            hint="Entrée envoie, Maj+Entrée ajoute une ligne."
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey) return;
-              event.preventDefault();
-              void send();
-            }}
+            hint={
+              restored
+                ? "Votre message est conservé ici : modifiez-le ou renvoyez-le."
+                : "Entrée pour envoyer, Maj+Entrée pour aller à la ligne."
+            }
           />
           <Button onClick={send} disabled={busy || !draft.trim() || pending.length > 0}>
             Envoyer

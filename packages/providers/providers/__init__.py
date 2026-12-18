@@ -19,6 +19,7 @@ from .capabilities import (
     estimate_cost_micros,
     estimate_tokens,
 )
+from .cloudflare import CloudflareWorkersAIAdapter
 from .costs import estimate_input_tokens, estimate_usage
 from .errors import (
     AuthError,
@@ -28,6 +29,7 @@ from .errors import (
     ModelNotFound,
     ProviderDown,
     ProviderError,
+    QuotaExceeded,
     RateLimit,
     map_http_error,
     sanitize_message,
@@ -56,6 +58,7 @@ __all__ = [
     "ChatEvent",
     "ChatMessage",
     "ChatRequest",
+    "CloudflareWorkersAIAdapter",
     "ContextOverflow",
     "DEFAULT_RETRY_POLICY",
     "DEFAULT_TIMEOUT",
@@ -71,6 +74,7 @@ __all__ = [
     "ProviderDown",
     "ProviderError",
     "ProviderSpec",
+    "QuotaExceeded",
     "RateLimit",
     "RetryPolicy",
     "TestResult",

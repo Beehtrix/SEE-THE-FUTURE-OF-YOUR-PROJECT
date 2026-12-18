@@ -1,144 +1,228 @@
-import type { AgentPendingPermission, AgentSession, ChatMessageInput } from "@see/protocol";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+import type { AgentDelta, AgentSession } from "@see/protocol";
+
+const ipc = vi.hoisted(() => {
+  const handlers = new Map<string, (delta: AgentDelta) => void>();
+  return {
+    handlers,
+    onAgentDelta: vi.fn((turnId: string, handler: (delta: AgentDelta) => void) => {
+      handlers.set(turnId, handler);
+      return () => handlers.delete(turnId);
+    }),
+  };
+});
+vi.mock("../lib/ipc", () => ({ onAgentDelta: ipc.onAgentDelta }));
 
 import { project } from "../test/fixtures";
-import { InterviewScreen, messageKeys } from "./InterviewScreen";
+import { InterviewScreen } from "./InterviewScreen";
 
-// jsdom n'implémente pas scrollIntoView ; l'écran s'en sert pour suivre le fil.
-beforeEach(() => {
-  Element.prototype.scrollIntoView = vi.fn();
-});
-
-function makeSession(overrides: Partial<AgentSession> = {}): AgentSession {
-  return {
-    id: "session-1",
-    projectId: project.id,
-    state: "interviewing",
-    role: "interviewer",
-    thread: [],
-    createdAt: null,
-    updatedAt: null,
-    ...overrides,
-  };
-}
-
-function renderScreen(overrides: {
-  session?: AgentSession | null;
-  pending?: AgentPendingPermission[];
-  busy?: boolean;
-  onSend?: (message: string) => Promise<void>;
-} = {}) {
+function renderScreen(onSend: (message: string) => Promise<boolean>) {
   return render(
     <InterviewScreen
       project={project}
-      session={overrides.session ?? makeSession()}
-      pending={overrides.pending ?? []}
+      session={null}
+      pending={[]}
       roles={["interviewer"]}
-      busy={overrides.busy ?? false}
+      busy={false}
       error=""
-      onSend={overrides.onSend ?? vi.fn(async () => undefined)}
-      onResume={vi.fn(async () => undefined)}
+      onSend={onSend}
+      onResume={vi.fn()}
       onOpenSettings={vi.fn()}
     />,
   );
 }
 
-const permission: AgentPendingPermission = {
-  tool: "storage.write",
-  callId: "toolu_01ABCdefGHIjkl",
-  decision: "ask",
-  reason: "L'agent veut enregistrer le brief.",
-};
+const composer = () => screen.getByRole("textbox", { name: /Votre message/ }) as HTMLTextAreaElement;
 
-describe("InterviewScreen composer (#10)", () => {
-  it("sends with Enter and keeps Shift+Enter for a line break", async () => {
-    const onSend = vi.fn(async () => undefined);
-    const user = userEvent.setup();
-    renderScreen({ onSend });
-
-    const composer = screen.getByRole("textbox");
-    await user.click(composer);
-    await user.type(composer, "Dépôt de boissons{Enter}");
-
-    expect(onSend).toHaveBeenCalledTimes(1);
-    expect(onSend).toHaveBeenCalledWith("Dépôt de boissons");
-    expect(composer).toHaveValue("");
+describe("InterviewScreen", () => {
+  beforeAll(() => {
+    Element.prototype.scrollIntoView = vi.fn();
   });
 
-  it("writes a newline with Shift+Enter without sending", async () => {
-    const onSend = vi.fn(async () => undefined);
+  afterEach(() => {
+    window.sessionStorage.clear();
+  });
+
+  it("restaure le message quand l'envoi échoue", async () => {
     const user = userEvent.setup();
-    renderScreen({ onSend });
+    const onSend = vi.fn().mockResolvedValue(false);
+    renderScreen(onSend);
 
-    const composer = screen.getByRole("textbox");
-    await user.click(composer);
-    await user.type(composer, "Ligne 1{Shift>}{Enter}{/Shift}Ligne 2");
+    await user.type(composer(), "Mon idée de dépôt");
+    await user.click(screen.getByRole("button", { name: "Envoyer" }));
 
+    expect(onSend).toHaveBeenCalledWith("Mon idée de dépôt");
+    await waitFor(() => expect(composer().value).toBe("Mon idée de dépôt"));
+    expect(screen.getByText(/conservé ici/)).toBeInTheDocument();
+  });
+
+  it("vide le champ seulement après une réponse réussie", async () => {
+    const user = userEvent.setup();
+    let resolve: (value: boolean) => void = () => undefined;
+    const onSend = vi.fn(
+      () =>
+        new Promise<boolean>((done) => {
+          resolve = done;
+        }),
+    );
+    const { unmount } = renderScreen(onSend);
+
+    await user.type(composer(), "Bonjour");
+    await user.click(screen.getByRole("button", { name: "Envoyer" }));
+    resolve(true);
+
+    await waitFor(() => expect(composer().value).toBe(""));
+    unmount();
+    renderScreen(onSend);
+    expect(composer().value).toBe("");
+  });
+
+  it("conserve le brouillon après un changement d'écran", async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderScreen(vi.fn().mockResolvedValue(true));
+
+    await user.type(composer(), "Brouillon en cours");
+    unmount();
+    renderScreen(vi.fn().mockResolvedValue(true));
+
+    expect(composer().value).toBe("Brouillon en cours");
+  });
+
+  it("garde le message envoyé si l'écran est quitté pendant l'attente", async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn(() => new Promise<boolean>(() => undefined));
+    const { unmount } = renderScreen(onSend);
+
+    await user.type(composer(), "Message en vol");
+    await user.click(screen.getByRole("button", { name: "Envoyer" }));
+    unmount();
+    renderScreen(onSend);
+
+    expect(composer().value).toBe("Message en vol");
+  });
+
+  it("affiche la réponse au fil de l'eau, l'outil en cours et permet d'annuler", async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[]}
+        roles={["interviewer"]}
+        busy
+        error=""
+        turnId="tour-1"
+        onCancel={onCancel}
+        onSend={vi.fn().mockResolvedValue(true)}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const emit = (delta: Omit<AgentDelta, "projectId" | "turnId">) =>
+      act(() => ipc.handlers.get("tour-1")?.({ projectId: project.id, turnId: "tour-1", ...delta }));
+
+    expect(screen.getByText("Il réfléchit…")).toBeInTheDocument();
+    emit({ kind: "iteration" });
+    emit({ kind: "text", text: "Combien de " });
+    emit({ kind: "text", text: "clients par jour ?" });
+    expect(screen.getByText("Combien de clients par jour ?")).toBeInTheDocument();
+
+    emit({ kind: "tool_start", tool: "update_brief" });
+    expect(screen.getByText("Mise à jour du brief…")).toBeInTheDocument();
+    emit({ kind: "tool_end", tool: "update_brief", ok: true });
+    expect(screen.queryByText("Mise à jour du brief…")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Annuler" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Annulation…" })).toBeDisabled();
+  });
+
+  it("envoie avec Entrée et garde Maj+Entrée pour aller à la ligne", async () => {
+    const user = userEvent.setup();
+    const onSend = vi.fn().mockResolvedValue(true);
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[]}
+        roles={["interviewer"]}
+        busy={false}
+        error=""
+        onSend={onSend}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const composer = screen.getByRole("textbox", { name: /Votre message/ });
+    await user.type(composer, "Une boulangerie{Shift>}{Enter}{/Shift}de quartier");
     expect(onSend).not.toHaveBeenCalled();
-    expect(composer).toHaveValue("Ligne 1\nLigne 2");
+    expect(composer).toHaveValue("Une boulangerie\nde quartier");
+    await user.type(composer, "{Enter}");
+    expect(onSend).toHaveBeenCalledWith("Une boulangerie\nde quartier");
   });
-});
 
-describe("InterviewScreen permission cards (#10)", () => {
-  it("does not show the technical callId to the user", () => {
-    renderScreen({ pending: [permission] });
-
-    expect(screen.getByText(/storage\.write/)).toBeInTheDocument();
-    expect(screen.getByText("L'agent veut enregistrer le brief.")).toBeInTheDocument();
-    expect(screen.queryByText(/toolu_01ABCdefGHIjkl/)).toBeNull();
-    expect(screen.queryByText(/^Appel /)).toBeNull();
+  it("présente les permissions sans identifiant technique", () => {
+    render(
+      <InterviewScreen
+        project={project}
+        session={null}
+        pending={[
+          {
+            tool: "run_simulation",
+            callId: "call_8f2c91",
+            decision: "ask",
+            reason: "La simulation utilise vos hypothèses.",
+          },
+        ]}
+        roles={["interviewer"]}
+        busy={false}
+        error=""
+        onSend={vi.fn()}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Permission requise : Simulation")).toBeInTheDocument();
+    expect(screen.getByText("Demande 1 sur 1")).toBeInTheDocument();
+    expect(screen.queryByText(/call_8f2c91/)).not.toBeInTheDocument();
   });
-});
 
-describe("InterviewScreen waiting line (#10)", () => {
-  const waitingLine = (): string => {
-    const line = document.querySelector(".chat-message--thinking p");
-    return line?.textContent ?? "";
-  };
-
-  it("names the step the agent is on instead of one static sentence", () => {
-    const { unmount } = renderScreen({ busy: true, session: makeSession({ state: "interviewing" }) });
-    const interviewing = waitingLine();
+  it("nomme l'étape en attente au lieu d'une phrase statique", () => {
+    const sessionFor = (state: AgentSession["state"]): AgentSession => ({
+      id: "session-1",
+      projectId: project.id,
+      state,
+      role: "interviewer",
+      thread: [],
+      createdAt: null,
+      updatedAt: null,
+    });
+    const screenFor = (state: AgentSession["state"]) => (
+      <InterviewScreen
+        project={project}
+        session={sessionFor(state)}
+        pending={[]}
+        roles={["interviewer"]}
+        busy
+        error=""
+        onSend={vi.fn().mockResolvedValue(true)}
+        onResume={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />
+    );
+    const { unmount } = render(screenFor("interviewing"));
+    const interviewing = document.querySelector(".chat-message--thinking p")?.textContent ?? "";
     unmount();
 
-    renderScreen({ busy: true, session: makeSession({ state: "brief_draft" }) });
-    const brief = waitingLine();
+    render(screenFor("brief_draft"));
+    const brief = document.querySelector(".chat-message--thinking p")?.textContent ?? "";
 
     expect(interviewing).toContain("question");
     expect(brief).toContain("brief");
     expect(interviewing).not.toBe(brief);
-  });
-});
-
-describe("messageKeys (#10)", () => {
-  const thread: ChatMessageInput[] = [
-    { role: "user", content: "Bonjour" },
-    { role: "assistant", content: "Quel est votre budget ?" },
-  ];
-
-  it("keeps the keys of the messages already on screen when one is appended", () => {
-    const before = messageKeys(thread);
-    const after = messageKeys([...thread, { role: "user", content: "500 000 FCFA" }]);
-
-    expect(after.slice(0, before.length)).toEqual(before);
-  });
-
-  it("gives two identical messages distinct keys, unlike an index", () => {
-    const keys = messageKeys([
-      { role: "user", content: "oui" },
-      { role: "user", content: "oui" },
-    ]);
-
-    expect(new Set(keys).size).toBe(2);
-  });
-
-  it("gives a message the same key whatever its position", () => {
-    const straight = messageKeys(thread);
-    const swapped = messageKeys([thread[1], thread[0]]);
-
-    expect(swapped[1]).toBe(straight[0]);
-    expect(swapped[0]).toBe(straight[1]);
   });
 });

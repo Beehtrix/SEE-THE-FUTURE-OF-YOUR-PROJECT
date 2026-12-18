@@ -12,6 +12,7 @@ import type {
   RoleName,
 } from "@see/protocol";
 import { useCallback, useEffect, useMemo, useState } from "react";
+
 import {
   Badge,
   Button,
@@ -43,6 +44,12 @@ import {
   setRole,
   testProvider,
 } from "../lib/ipc";
+import {
+  accountIdFromUrl,
+  isAccountId,
+  needsAccountId,
+  urlWithAccountId,
+} from "../lib/providerUrl";
 
 type LogLevel = "info" | "success" | "error";
 
@@ -65,6 +72,7 @@ interface ProfileForm {
   provider: string;
   model: string;
   baseUrl: string;
+  accountId: string;
   apiKey: string;
   keychainRef: string;
 }
@@ -74,6 +82,7 @@ const EMPTY_FORM: ProfileForm = {
   provider: "openai",
   model: "",
   baseUrl: "",
+  accountId: "",
   apiKey: "",
   keychainRef: "",
 };
@@ -180,6 +189,7 @@ export function ProvidersPanel({ disabled, onLog, initialProjectId }: Props) {
       provider: id,
       model: spec?.defaultModel ?? "",
       baseUrl: spec?.baseUrl ?? "",
+      accountId: "",
     }));
   };
 
@@ -212,6 +222,14 @@ export function ProvidersPanel({ disabled, onLog, initialProjectId }: Props) {
       setError("Fournisseur requis.");
       return;
     }
+    const accountTemplate = needsAccountId(provider?.baseUrl) ? provider?.baseUrl ?? null : null;
+    if (accountTemplate && !isAccountId(form.accountId)) {
+      setError("Account ID requis : 32 caractères hexadécimaux, visibles sur la page Workers AI.");
+      return;
+    }
+    const baseUrl = accountTemplate
+      ? urlWithAccountId(accountTemplate, form.accountId)
+      : form.baseUrl.trim() || null;
     setBusy(true);
     setError("");
     try {
@@ -233,7 +251,7 @@ export function ProvidersPanel({ disabled, onLog, initialProjectId }: Props) {
         name: form.name.trim(),
         provider: form.provider,
         model: form.model.trim() || null,
-        baseUrl: form.baseUrl.trim() || null,
+        baseUrl,
         keychainRef,
         capabilities: {},
       });
@@ -253,6 +271,7 @@ export function ProvidersPanel({ disabled, onLog, initialProjectId }: Props) {
       provider: profile.provider,
       model: profile.model ?? "",
       baseUrl: profile.baseUrl ?? "",
+      accountId: accountIdFromUrl(profile.baseUrl),
       apiKey: "",
       keychainRef: profile.keychainRef ?? "",
     });
@@ -491,12 +510,23 @@ export function ProvidersPanel({ disabled, onLog, initialProjectId }: Props) {
                 onChange={(event) => setForm({ ...form, model: event.target.value })}
                 placeholder={provider?.defaultModel ?? "gpt-4o-mini"}
               />
-              <Field
-                label="URL de base"
-                value={form.baseUrl}
-                onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
-                placeholder="https://..."
-              />
+              {needsAccountId(provider?.baseUrl) ? (
+                <Field
+                  label="Account ID"
+                  value={form.accountId}
+                  onChange={(event) => setForm({ ...form, accountId: event.target.value })}
+                  placeholder="32 caractères hexadécimaux"
+                  autoComplete="off"
+                  hint="Tableau de bord Cloudflare → AI → Workers AI → Use REST API."
+                />
+              ) : (
+                <Field
+                  label="URL de base"
+                  value={form.baseUrl}
+                  onChange={(event) => setForm({ ...form, baseUrl: event.target.value })}
+                  placeholder="https://..."
+                />
+              )}
               <div className="ui-field-grid__span">
                 <Field
                   label="Clé API"

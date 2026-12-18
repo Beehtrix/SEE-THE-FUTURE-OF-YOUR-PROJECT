@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
+import time
 import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +22,7 @@ from agent_core import (
     default_registry,
     normalize_thread,
     role_for_state,
+    scrub_secrets,
     system_message,
     trim_messages,
     validate_state,
@@ -36,6 +41,72 @@ from see_storage import AgentSession, ProjectStore, StorageValidationError
 from . import benchmark_service, provider_service
 
 DEFAULT_MAX_ITERATIONS = 6
+DELTA_FLUSH_CHARS = 48
+DELTA_FLUSH_SECONDS = 0.06
+
+Notifier = Callable[[str, dict[str, Any]], None]
+Emit = Callable[..., None]
+
+
+def _silent(_kind: str, **_fields: Any) -> None:
+    return None
+
+
+@dataclass
+class _RunningTurn:
+    turn_id: str | None
+    loop: asyncio.AbstractEventLoop
+    task: asyncio.Task[Any]
+
+
+_running_lock = threading.Lock()
+_running: dict[str, _RunningTurn] = {}
+# Annulation reçue avant que le worker ait démarré le tour correspondant.
+_early_cancels: dict[str, str | None] = {}
+
+
+class _NotifyingRegistry:
+    """Signale le début et la fin de chaque outil sans toucher à agent-core."""
+
+    def __init__(self, inner: ToolRegistry, emit: Emit) -> None:
+        self._inner = inner
+        self._emit = emit
+
+    def definitions(self) -> Any:
+        return self._inner.definitions()
+
+    def execute(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        self._emit("tool_start", tool=name)
+        outcome = self._inner.execute(name, *args, **kwargs)
+        self._emit("tool_end", tool=name, ok=bool(outcome.ok))
+        return outcome
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _DeltaBuffer:
+    """Regroupe les fragments de texte pour limiter le nombre de notifications."""
+
+    def __init__(self, emit: Emit) -> None:
+        self._emit = emit
+        self._parts: list[str] = []
+        self._size = 0
+        self._last = time.monotonic()
+
+    def add(self, text: str) -> None:
+        self._parts.append(text)
+        self._size += len(text)
+        now = time.monotonic()
+        if self._size >= DELTA_FLUSH_CHARS or now - self._last >= DELTA_FLUSH_SECONDS:
+            self.flush(now)
+
+    def flush(self, now: float | None = None) -> None:
+        if self._parts:
+            self._emit("text", text="".join(self._parts))
+            self._parts.clear()
+            self._size = 0
+        self._last = now if now is not None else time.monotonic()
 DEFAULT_CONTEXT_TOKENS = 24_000
 
 
@@ -271,6 +342,15 @@ def _thread_has_pending(thread: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _is_retry_of_last_message(thread: list[dict[str, Any]], message: str) -> bool:
+    """Le dernier message est le même texte utilisateur resté sans réponse."""
+
+    if not thread:
+        return False
+    last = thread[-1]
+    return last.get("role") == "user" and last.get("content") == scrub_secrets(message)
+
+
 def _latest_result(
     store: ProjectStore, project_id: str
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -370,14 +450,38 @@ def _chat_messages(
     return [system, *trim_messages(normalize_thread(thread), max_tokens=DEFAULT_CONTEXT_TOKENS)]
 
 
+class _TurnAdapter:
+    """Un client fournisseur par tour : connexion et TLS réutilisés entre itérations."""
+
+    def __init__(self, profile: dict[str, Any], api_key: str | None) -> None:
+        self._profile = profile
+        self._api_key = api_key
+        self._adapter: Any = None
+
+    def get(self) -> Any:
+        if self._adapter is None:
+            self._adapter = create_adapter(
+                str(self._profile["provider"]),
+                base_url=self._profile.get("baseUrl"),
+                api_key=self._api_key,
+            )
+        return self._adapter
+
+    async def aclose(self) -> None:
+        if self._adapter is not None:
+            adapter, self._adapter = self._adapter, None
+            await adapter.aclose()
+
+
 async def _chat_once(
     store: ProjectStore,
     project_id: str,
     profile: dict[str, Any],
     model: str,
-    api_key: str | None,
+    adapters: _TurnAdapter,
     messages: list[ChatMessage],
     tools: list[Any],
+    emit: Emit = _silent,
 ) -> Any:
     from agent_core import ModelResponse
 
@@ -393,19 +497,18 @@ async def _chat_once(
     provider_service.assert_budget(
         store, project_id, provider=provider, request=request
     )
-    adapter = create_adapter(
-        provider,
-        base_url=profile.get("baseUrl"),
-        api_key=api_key,
-    )
+    adapter = adapters.get()
     text_parts: list[str] = []
     tool_calls: list[Any] = []
     usage = None
     finish_reason = None
+    deltas = _DeltaBuffer(emit)
+    emit("iteration")
     try:
         async for event in adapter.chat(request):
             if event.type == "text_delta" and event.text:
                 text_parts.append(event.text)
+                deltas.add(event.text)
             elif event.type == "tool_call" and event.tool_call is not None:
                 tool_calls.append(event.tool_call)
             elif event.type == "usage" and event.usage is not None:
@@ -413,7 +516,7 @@ async def _chat_once(
             elif event.type == "done":
                 finish_reason = event.finish_reason
     finally:
-        await adapter.aclose()
+        deltas.flush()
     text = "".join(text_parts)
     capabilities = capabilities_for(provider, model)
     if usage is None:
@@ -448,6 +551,7 @@ async def _chat_once(
 async def _run_turn(
     store: ProjectStore,
     params: dict[str, Any],
+    emit: Emit = _silent,
 ) -> dict[str, Any]:
     project_id = _required_text(params, "projectId")
     project = store.projects.require(project_id)
@@ -479,8 +583,15 @@ async def _run_turn(
 
     message = _optional_text(params, "message")
     thread = list(session.thread)
-    if message and not _thread_has_pending(thread):
-        thread.append({"role": "user", "content": message})
+    if (
+        message
+        and not _thread_has_pending(thread)
+        and not _is_retry_of_last_message(thread, message)
+    ):
+        thread.append({"role": "user", "content": scrub_secrets(message)})
+        # Enregistré avant l'appel au fournisseur : un échec réseau ou un
+        # timeout ne fait plus disparaître ce que l'utilisateur a écrit.
+        session = store.agent_sessions.upsert(project_id, state_name, role, thread)
     raw_approvals = params.get("approvals", [])
     if not isinstance(raw_approvals, list):
         raise StorageValidationError("approvals doit être une liste")
@@ -559,7 +670,7 @@ async def _run_turn(
             content, encoding="utf-8"
         )
 
-    registry: ToolRegistry = default_registry()
+    registry: Any = _NotifyingRegistry(default_registry(), emit)
     resolver = PermissionResolver()
     decisions = {
         item.tool: item.decision
@@ -587,15 +698,18 @@ async def _run_turn(
         benchmark_indicators=benchmark_indicators,
     )
 
+    adapters = _TurnAdapter(profile, api_key)
+
     async def chat(current: list[ChatMessage], tools: list[Any]) -> Any:
         return await _chat_once(
             store,
             project_id,
             profile,
             assignment.model,
-            api_key,
+            adapters,
             current,
             tools,
+            emit,
         )
 
     loop = AgentLoop(
@@ -604,15 +718,18 @@ async def _run_turn(
         trace=trace,
         max_iterations=_max_iterations(params),
     )
-    result = await loop.run(
-        messages,
-        role=role,
-        state=state_name,
-        chat=chat,
-        context=context,
-        decisions=decisions,
-        approvals=approvals,
-    )
+    try:
+        result = await loop.run(
+            messages,
+            role=role,
+            state=state_name,
+            chat=chat,
+            context=context,
+            decisions=decisions,
+            approvals=approvals,
+        )
+    finally:
+        await adapters.aclose()
     stored_thread = [
         message.model_dump(by_alias=True, exclude_none=True)
         for message in result.messages
@@ -674,12 +791,71 @@ def _log_permissions(store: ProjectStore, project_id: str, result: Any) -> None:
         )
 
 
-def turn(store: ProjectStore, params: dict[str, Any]) -> dict[str, Any]:
-    return asyncio.run(_run_turn(store, params))
+def _turn_id(params: dict[str, Any]) -> str | None:
+    value = params.get("turnId")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 64:
+        raise StorageValidationError("turnId doit être une chaîne de 1 à 64 caractères")
+    return value
+
+
+def turn(
+    store: ProjectStore,
+    params: dict[str, Any],
+    notify: Notifier | None = None,
+) -> dict[str, Any]:
+    project_id = _required_text(params, "projectId")
+    turn_id = _turn_id(params)
+
+    def emit(kind: str, **fields: Any) -> None:
+        if notify is None or turn_id is None:
+            return
+        payload: dict[str, Any] = {"projectId": project_id, "turnId": turn_id, "kind": kind}
+        payload.update({key: value for key, value in fields.items() if value is not None})
+        notify("agent.delta", payload)
+
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(_run_turn(store, params, emit))
+    with _running_lock:
+        _running[project_id] = _RunningTurn(turn_id, loop, task)
+        early = _early_cancels.pop(project_id, False)
+    if early is not False and (early is None or early == turn_id):
+        task.cancel()
+    try:
+        return loop.run_until_complete(task)
+    except asyncio.CancelledError as error:
+        raise AgentError("réponse annulée à votre demande", code="cancelled") from error
+    finally:
+        with _running_lock:
+            current = _running.get(project_id)
+            if current is not None and current.task is task:
+                del _running[project_id]
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+
+
+def cancel(params: dict[str, Any]) -> dict[str, Any]:
+    """Annule le tour en cours d'un projet ; appelé depuis la boucle RPC."""
+
+    project_id = _required_text(params, "projectId")
+    turn_id = _optional_text(params, "turnId")
+    with _running_lock:
+        running = _running.get(project_id)
+        if running is None:
+            if turn_id is not None:
+                _early_cancels[project_id] = turn_id
+            return {"cancelled": False}
+        if turn_id is not None and running.turn_id not in (None, turn_id):
+            return {"cancelled": False}
+        # Sous le verrou : le tour se retire du registre avant de fermer sa boucle.
+        running.loop.call_soon_threadsafe(running.task.cancel)
+    return {"cancelled": True}
 
 
 __all__ = [
     "AgentError",
+    "cancel",
     "delete_permission",
     "export_trace",
     "list_permissions",

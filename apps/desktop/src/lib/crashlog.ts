@@ -1,4 +1,5 @@
 import { scrubDiagnosticText } from "./diagnostic";
+import { uiLog } from "./ipc";
 
 export interface CrashEntry {
   at: string;
@@ -81,6 +82,29 @@ export function installCrashLogger(): () => void {
   };
   const onRejection = (event: PromiseRejectionEvent) => {
     recordCrash("rejection", event.reason);
+  };
+  window.addEventListener("error", onError);
+  window.addEventListener("unhandledrejection", onRejection);
+  return () => {
+    window.removeEventListener("error", onError);
+    window.removeEventListener("unhandledrejection", onRejection);
+  };
+}
+
+/**
+ * Recopie les erreurs non interceptées dans le journal technique local,
+ * nettoyées, indépendamment du journal d'erreurs optionnel ci-dessus.
+ */
+export function installTechnicalLogger(): () => void {
+  const describe = (reason: unknown) =>
+    scrubDiagnosticText(
+      reason instanceof Error ? `${reason.message} ${reason.stack ?? ""}` : String(reason ?? ""),
+    ).slice(0, 2_000);
+  const onError = (event: ErrorEvent) => {
+    void uiLog("error", `erreur non interceptée: ${describe(event.error ?? event.message)}`);
+  };
+  const onRejection = (event: PromiseRejectionEvent) => {
+    void uiLog("error", `promesse rejetée: ${describe(event.reason)}`);
   };
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);

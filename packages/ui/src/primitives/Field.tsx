@@ -1,7 +1,7 @@
 import {
   useId,
   type InputHTMLAttributes,
-  type KeyboardEventHandler,
+  type KeyboardEvent,
   type ReactNode,
   type SelectHTMLAttributes,
 } from "react";
@@ -80,7 +80,7 @@ export function TextareaField({
   rows?: number;
   placeholder?: string;
   className?: string;
-  onKeyDown?: KeyboardEventHandler<HTMLTextAreaElement>;
+  onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
   const id = useId();
   return (

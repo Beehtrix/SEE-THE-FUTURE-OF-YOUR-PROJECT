@@ -8,6 +8,12 @@ et le versionnage sémantique.
 
 ### Ajouté
 
+- Fournisseur **Cloudflare Workers AI** : Account ID dans le profil, token dans
+  le trousseau, modèles lus dans le catalogue Cloudflare (appel d'outils
+  requis, modèles retirés exclus), `llama-4-scout` par défaut. Quota gratuit
+  épuisé, token refusé et modèle retiré produisent des messages lisibles
+  (ADR 0021).
+
 - Cockpit interactif : hypothèses, événements, surface 2D, recherche d'objectif
   et vue 3D avec repli 2D.
 - Simulation progressive reproductible : drafts réactifs, runs finaux de
@@ -24,6 +30,13 @@ et le versionnage sémantique.
 - Diagnostic local exportable, avec masquage des clés, chemins, courriels et
   noms de projets.
 - Journal local des erreurs, désactivé par défaut, sans envoi réseau.
+- Journal technique local toujours actif (`desktop.log`, rotation à 2 Mo),
+  nettoyé des clés et du dossier personnel, inclus dans l'export de diagnostic ;
+  la politique de confidentialité est mise à jour en conséquence.
+- Réponse de l'agent affichée au fil de l'eau, outil en cours visible et
+  bouton « Annuler » pendant un tour (protocole `1.17.0`, ADR 0020).
+- Bandeau « Moteur local arrêté » et redémarrage automatique du sidecar dès le
+  lancement, suspendu après cinq arrêts en une minute.
 - Écran « À propos » : versions, licence MIT, mentions de transparence et
   résumé de confidentialité/CGU.
 
@@ -32,10 +45,24 @@ et le versionnage sémantique.
 - Clés d'API uniquement dans le trousseau du système.
 - Aucune télémétrie automatique dans cette version.
 - Scripts générés exécutés uniquement après revue humaine et en sandbox.
-- Protocole IPC `1.16.0` généré depuis une source unique.
+- Protocole IPC `1.17.0` généré depuis une source unique.
 
 ### Corrigé
 
+- Pendant un tour d'agent, seuls l'entretien, le brief, les hypothèses et la
+  liste des projets sont verrouillés : le cockpit de simulation reste
+  utilisable.
+- Un seul client HTTP par tour d'agent au lieu d'un par itération, et les
+  simulations lancées par l'agent utilisent la qualité `final` du moteur
+  (5 000 runs) au lieu de 10 000.
+- Entretien : envoi avec Entrée (Maj+Entrée pour aller à la ligne), noms
+  d'outils lisibles, plus d'identifiant technique dans les permissions.
+- L'interface ne se fige plus pendant un appel IA, le sidecar continue de
+  servir les autres requêtes, et un message non envoyé n'est plus perdu.
+- Une exception d'affichage n'aboutit plus à un écran blanc : un message
+  permet de réafficher l'écran ou de revenir aux projets.
+- Les erreurs fournisseur, budget, délai et arrêt du moteur sont affichées en
+  langage clair, avec accès direct aux réglages quand c'est utile.
 - `protocol:check` ne signale plus de faux écart sur Windows : les fichiers
   générés sont comparés après normalisation des fins de ligne et déclarés en
   `eol=lf` dans `.gitattributes`.

@@ -4,7 +4,7 @@ from math import ceil
 
 from .base import Capabilities
 
-MATRIX_VERSION = "2026.11.1"
+MATRIX_VERSION = "2026.12.1"
 
 _MATRIX: dict[str, dict[str, object]] = {
     "gpt-4o-mini": {
@@ -149,6 +149,40 @@ _MATRIX: dict[str, dict[str, object]] = {
         "native_structured_output": True,
         "input_price_per_million": 2.00,
         "output_price_per_million": 6.00,
+    },
+    # Cloudflare Workers AI : prix du catalogue au 2026-12-14.
+    "@cf/meta/llama-4-scout-17b-16e-instruct": {
+        "context_window": 131_000,
+        "native_tools": True,
+        "input_price_per_million": 0.27,
+        "output_price_per_million": 0.85,
+    },
+    "@cf/openai/gpt-oss-120b": {
+        "context_window": 128_000,
+        "native_tools": True,
+        "reasoning": True,
+        "input_price_per_million": 0.35,
+        "output_price_per_million": 0.75,
+    },
+    "@cf/openai/gpt-oss-20b": {
+        "context_window": 128_000,
+        "native_tools": True,
+        "reasoning": True,
+        "input_price_per_million": 0.20,
+        "output_price_per_million": 0.30,
+    },
+    "@cf/qwen/qwen3.8-27b": {
+        "context_window": 262_144,
+        "native_tools": True,
+        "reasoning": True,
+        "input_price_per_million": 0.45,
+        "output_price_per_million": 3.20,
+    },
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast": {
+        "context_window": 24_000,
+        "native_tools": True,
+        "input_price_per_million": 0.293,
+        "output_price_per_million": 2.253,
     },
     "mistral-small": {
         "context_window": 128_000,

@@ -38,13 +38,15 @@ function useTheme() {
   }, [theme]);
   return [theme, setTheme] as const;
 }
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   SandboxReviewPanel,
   type SandboxProposal,
 } from "./components/SandboxReviewPanel";
 import { GuidedTour } from "./components/onboarding/GuidedTour";
 import { useViewHotkeys } from "./hooks/useViewHotkeys";
-import { installCrashLogger } from "./lib/crashlog";
+import { installCrashLogger, installTechnicalLogger } from "./lib/crashlog";
+import { toIpcError, type ErrorAction } from "./lib/errors";
 import { downloadBase64, downloadText } from "./lib/download";
 import { BriefScreen } from "./screens/BriefScreen";
 import { BranchesScreen } from "./screens/BranchesScreen";
@@ -62,6 +64,7 @@ import {
   agentTurn,
   buildReport,
   buildReportPdf,
+  cancelAgentTurn,
   createProject,
   createProjectFromTemplate,
   deleteAgentPermission,
@@ -74,6 +77,7 @@ import {
   listProjects,
   listRoles,
   listTemplates,
+  onSidecarStatus,
   onSimulationProgress,
   pingSidecar,
   restartSidecar,
@@ -127,9 +131,15 @@ function timestamp(): string {
   return new Date().toLocaleTimeString("fr-FR", { hour12: false });
 }
 
+function newTurnId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 function humanize(reason: unknown): string {
-  const text = reason instanceof Error ? reason.message : String(reason);
-  return text.replace(/^Error:\s*/i, "");
+  return toIpcError(reason).message;
 }
 
 function suggestedView(data: ProjectDataResult, session: AgentSession | null): View {
@@ -175,6 +185,7 @@ function sandboxProposalFromEvent(event: AgentToolEvent): SandboxProposal | null
 export function App() {
   const [theme, setTheme] = useTheme();
   const [status, setStatus] = useState<SidecarStatus | null>(null);
+  const runningRef = useRef<boolean | null>(null);
   const [health, setHealth] = useState<HealthResult | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [templates, setTemplates] = useState<TemplateSummary[]>([]);
@@ -196,7 +207,11 @@ export function App() {
   const [reportBusy, setReportBusy] = useState(false);
   const cockpitDirty = useRef(false);
   const [busy, setBusy] = useState(false);
+  // Un tour d'agent ne bloque que ce qu'il peut modifier : le cockpit reste utilisable.
+  const [agentBusy, setAgentBusy] = useState(false);
   const [error, setError] = useState("");
+  const [errorAction, setErrorAction] = useState<ErrorAction>(null);
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [locale, setLocale] = useState<"fr" | "en">(() =>
     localStorage.getItem("seefuture.locale") === "en" ? "en" : "fr",
@@ -228,6 +243,7 @@ export function App() {
 
   const refreshStatus = useCallback(async () => {
     const nextStatus = await getSidecarStatus();
+    runningRef.current = nextStatus.running;
     setStatus(nextStatus);
     if (nextStatus.running) {
       setHealth(await getSidecarHealth());
@@ -324,6 +340,38 @@ export function App() {
   }, [bootstrap]);
 
   useEffect(() => installCrashLogger(), []);
+  useEffect(() => installTechnicalLogger(), []);
+
+  useEffect(() => {
+    if (!ipcAvailable) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onSidecarStatus((event) => {
+      const wasRunning = runningRef.current;
+      runningRef.current = event.running;
+      if (event.running && wasRunning === false) {
+        pushLog("success", "Moteur local redémarré.");
+      } else if (!event.running && wasRunning !== false) {
+        pushLog("error", event.error ?? "Moteur local arrêté.");
+      }
+      setStatus((current) => ({
+        running: event.running,
+        pid: event.running ? current?.pid : undefined,
+        error: event.error ?? undefined,
+      }));
+      if (event.running) void refreshStatus().catch(() => undefined);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [pushLog, refreshStatus]);
 
   useEffect(() => {
     const handleOnline = () => setOnline(true);
@@ -356,6 +404,10 @@ export function App() {
   useEffect(() => {
     setNarration("");
   }, [activeProject?.id, data?.run?.id]);
+
+  useEffect(() => {
+    if (!error) setErrorAction(null);
+  }, [error]);
 
   useEffect(() => {
     setSandboxProposal(null);
@@ -517,10 +569,12 @@ export function App() {
   const runAgentTurn = useCallback(
     async (params: AgentTurnParams) => {
       if (!activeProject) return null;
-      setBusy(true);
+      const turnId = params.turnId ?? newTurnId();
+      setAgentBusy(true);
       setError("");
+      setActiveTurnId(turnId);
       try {
-        const result = await agentTurn(params);
+        const result = await agentTurn({ ...params, turnId });
         setSession(result.session);
         setPending(result.pendingPermissions);
         await refreshWorkspace(activeProject.id);
@@ -551,11 +605,18 @@ export function App() {
         }
         return result;
       } catch (reason) {
-        setError(humanize(reason));
-        pushLog("error", humanize(reason));
+        const failure = toIpcError(reason);
+        if (failure.kind === "cancelled") {
+          pushLog("info", "Réponse de l'agent annulée.");
+          return null;
+        }
+        setError(failure.message);
+        setErrorAction(failure.action);
+        pushLog("error", `${failure.message} (${failure.detail})`);
         return null;
       } finally {
-        setBusy(false);
+        setActiveTurnId(null);
+        setAgentBusy(false);
       }
     },
     [activeProject, pushLog, refreshWorkspace],
@@ -563,11 +624,19 @@ export function App() {
 
   const handleSend = useCallback(
     async (message: string) => {
-      if (!activeProject) return;
-      await runAgentTurn({ projectId: activeProject.id, message });
+      if (!activeProject) return false;
+      const result = await runAgentTurn({ projectId: activeProject.id, message });
+      return result !== null;
     },
     [activeProject, runAgentTurn],
   );
+
+  const handleCancelTurn = useCallback(() => {
+    if (!activeProject || !activeTurnId) return;
+    void cancelAgentTurn({ projectId: activeProject.id, turnId: activeTurnId }).catch((reason) =>
+      pushLog("error", `Annulation impossible : ${humanize(reason)}`),
+    );
+  }, [activeProject, activeTurnId, pushLog]);
 
   const handleSandboxContinue = useCallback(
     async (message: string) => {
@@ -834,6 +903,22 @@ export function App() {
         </InlineAlert>
       ) : null}
 
+      {ipcAvailable && status && !status.running ? (
+        <InlineAlert tone="danger" title="Moteur local arrêté">
+          {status.error ?? "Le moteur de calcul ne répond plus."} Les actions qui en dépendent
+          échoueront jusqu'à son redémarrage.{" "}
+          <Button variant="ghost" size="small" onClick={() => void handleRestart()}>
+            Redémarrer le moteur
+          </Button>
+        </InlineAlert>
+      ) : null}
+
+      <ErrorBoundary
+        key={view}
+        scope={view}
+        onLeave={view === "projects" ? undefined : () => navigate("projects")}
+        leaveLabel="Revenir aux projets"
+      >
       {error && view === "settings" ? <InlineAlert tone="danger" title="Action impossible">{error}</InlineAlert> : null}
 
       {view === "projects" || !activeProject ? (
@@ -841,7 +926,7 @@ export function App() {
           projects={projects}
           activeProject={activeProject}
           templates={templates}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onCreate={handleCreateProject}
           onCreateFromTemplate={handleCreateFromTemplate}
@@ -856,8 +941,11 @@ export function App() {
           session={session}
           pending={pending}
           roles={roles}
-          busy={busy}
+          busy={agentBusy}
           error={error}
+          errorAction={errorAction}
+          turnId={activeTurnId}
+          onCancel={handleCancelTurn}
           onSend={handleSend}
           onResume={handleResume}
           onOpenSettings={() => navigate("settings")}
@@ -868,7 +956,7 @@ export function App() {
         <BriefScreen
           project={activeProject}
           brief={data?.brief ?? null}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onSave={handleSaveBrief}
           onNext={() => navigate("hypotheses")}
@@ -880,7 +968,7 @@ export function App() {
           project={activeProject}
           brief={data?.brief ?? null}
           scenario={data?.scenario ?? null}
-          busy={busy}
+          busy={busy || agentBusy}
           error={error}
           onSave={handleSaveScenario}
           onNext={() => navigate("simulation")}
@@ -960,6 +1048,8 @@ export function App() {
         />
       ) : null}
 
+      </ErrorBoundary>
+
       {sandboxProposal && activeProject ? (
         <SandboxReviewPanel
           projectId={activeProject.id}
@@ -980,7 +1070,7 @@ export function App() {
           >
             {theme === "dark" ? "Thème clair" : "Thème sombre"}
           </Button>
-          <Button variant="ghost" size="small" onClick={handleReload} disabled={busy}>
+          <Button variant="ghost" size="small" onClick={handleReload} disabled={busy || agentBusy}>
             Recharger l'application
           </Button>
         </div>
